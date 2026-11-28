@@ -50,23 +50,35 @@ def _batch_spectrum_label(path_pack, scan_name):
     return sample
 
 
-def get_mcc_val(path_pack, energy, channel, spatial_mask, strict=False):
+def get_mcc_val(path_pack, energy, channel, spatial_mask, strict=False, incomplete_as_nan=False, warn=False):
     """
     Extracts the average value of a given MCC channel inside the spatial mask
     at a specific energy step.
     """
     mf = path_pack.get('mcc_files', {}).get(energy)
+    if incomplete_as_nan and (not mf or not os.path.exists(mf) or os.path.getsize(mf) == 0):
+        if warn:
+            print(f"  [Warning] MCC channel {channel} at {energy} eV in {path_pack.get('scan_name', 'scan')} is missing; using a gap.")
+        return np.nan
     if mf and os.path.exists(mf):
         try:
             df = pd.read_csv(mf) if mf.endswith('.csv') else pd.read_table(mf)
             df.columns = [c.replace('#', '').strip() for c in df.columns]
+            if incomplete_as_nan and len(df) < spatial_mask.size:
+                if warn:
+                    print(f"  [Warning] MCC channel {channel} at {energy} eV in {path_pack.get('scan_name', 'scan')} has {len(df)} of {spatial_mask.size} points; using a gap because missing positions are unknown.")
+                return np.nan
             num_pts = min(len(df), spatial_mask.size)
             col = next((v for v in [f'ch{channel}', f'mcc{channel}', str(channel)] if v in df.columns), None)
             if col is not None:
                 col_data = df[col].values[:num_pts]
                 val = col_data[spatial_mask[:num_pts]].mean()
-                if not np.isnan(val):
+                if not np.isnan(val) and (not incomplete_as_nan or np.isfinite(val)):
                     return val
+                if incomplete_as_nan:
+                    if warn:
+                        print(f"  [Warning] MCC channel {channel} at {energy} eV in {path_pack.get('scan_name', 'scan')} is not finite; using a gap.")
+                    return np.nan
         except Exception as error:
             if strict:
                 raise ValueError(f"Cannot read MCC channel {channel} at {energy} eV: {error}") from error
@@ -75,17 +87,18 @@ def get_mcc_val(path_pack, energy, channel, spatial_mask, strict=False):
     return 1.0 if channel == 1 else 0.0
 
 
-def _batch_spatial_mask(path_pack, map_roi):
+def _batch_spatial_mask(path_pack, map_roi, full_coordinates=False):
     x_raw = path_pack.get('x', np.array([]))
     y_raw = path_pack.get('y', np.array([]))
     count = min(x_raw.size, y_raw.size)
-    try:
-        first_det = list(path_pack['sdd_files'].keys())[0]
-        first_path = path_pack['sdd_files'][first_det].get(path_pack['energies'][0])
-        if first_path and os.path.exists(first_path):
-            count = min(os.path.getsize(first_path) // 1024, count)
-    except (IndexError, KeyError, TypeError, OSError):
-        pass
+    if not full_coordinates:
+        try:
+            first_det = list(path_pack['sdd_files'].keys())[0]
+            first_path = path_pack['sdd_files'][first_det].get(path_pack['energies'][0])
+            if first_path and os.path.exists(first_path):
+                count = min(os.path.getsize(first_path) // 1024, count)
+        except (IndexError, KeyError, TypeError, OSError):
+            pass
     x, y = x_raw[:count], y_raw[:count]
     if map_roi is None:
         if len(x) and len(y):
@@ -97,7 +110,7 @@ def _batch_spatial_mask(path_pack, map_roi):
     return (x >= x1) & (x <= x2) & (y >= y1) & (y <= y2)
 
 
-def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_roi=None, show_markers=True, use_color=True, auto_element_roi=False, element=None, n_sigma=2.0, hpc_config=None):
+def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_roi=None, show_markers=True, use_color=True, auto_element_roi=False, element=None, n_sigma=2.0, energy_shift=0.0, hpc_config=None):
     """
     Plots the XANES spectra (energy dependence) of multiple loaded scans together,
     supporting interactive ROI selection, live ROI refresh, I0 normalization,
@@ -114,6 +127,8 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
             across the batch. Requires applying SDD calibration. Overrides xrf_roi on success.
         element (str, optional): Element override for automatic fitting (also enables fitting).
         n_sigma (float): Gaussian ROI half-width in standard deviations.
+        energy_shift (float): Shift incident-energy coordinates by this many eV.
+            SDD emission-energy calibration and ROI bounds are unchanged.
     """
     if not data_packs:
         print("No scans to plot.", file=sys.stderr)
@@ -136,8 +151,13 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
             print("Warning: sdd_calibration.json not found. Falling back to fixed channel ROI.", file=sys.stderr)
             use_calibration = False
 
+    if energy_shift != 0.0:
+        print(f"[Batch Energy Shift] Applying energy shift of {energy_shift:+.2f} eV to all spectra.", file=sys.stderr)
+
     if auto_element_roi or element is not None:
         if not use_calibration or not calib_data:
+            if hpc_config is not None and hpc_config.get('strict_auto_roi'):
+                raise ValueError("Automatic element ROI requires SDD calibration.")
             print("[Batch Auto Element ROI] SDD calibration must be applied for automatic fitting. "
                   "Using the supplied ROI or default channel ROI.", file=sys.stderr)
         else:
@@ -147,8 +167,16 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
             fit_res = None
             if reference is not None:
                 print(f"[Batch Auto Element ROI] Reference: {reference.get('scan_name', 'first spectrum stack')}")
+                fit_reference = reference
+                if hpc_config is not None and hpc_config.get('strict_multi_edge'):
+                    fit_reference = dict(reference)
+                    gaps = hpc_config['sdd_gaps'][0]
+                    fit_reference['sdd_files'] = {
+                        det: {energy: path for energy, path in files.items() if (det, energy) not in gaps}
+                        for det, files in reference['sdd_files'].items()
+                    }
                 fit_res = elem_roi_utils.auto_detect_and_fit_stack_roi(
-                    reference, map_roi=map_roi, element_override=element,
+                    fit_reference, map_roi=map_roi, element_override=element,
                     n_sigma=n_sigma, verbose=True
                 )
             if fit_res and 'xrf_roi' in fit_res:
@@ -157,6 +185,8 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
                 print(f"[Batch Auto Element ROI] Shared ROI for all scans: "
                       f"{min(xrf_roi):.2f}-{max(xrf_roi):.2f} eV")
             else:
+                if hpc_config is not None and hpc_config.get('strict_auto_roi'):
+                    raise ValueError("Automatic element ROI fitting failed for this edge.")
                 print("[Batch Auto Element ROI] No ROI could be fitted from the first spectrum stack. "
                       "Using the supplied ROI or default channel ROI.", file=sys.stderr)
 
@@ -281,21 +311,24 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
         for scan_idx, path_pack in enumerate(data_packs):
             scan_name = path_pack.get('scan_name', f"Scan_{scan_idx + 1}")
             spectrum_label = _batch_spectrum_label(path_pack, scan_name)
-            all_energies = np.array(sorted(path_pack.get('energies', [])))
-            if len(all_energies) <= 2:
-                print(f"  [Batch Loader] Skipping spatial map / survey scan '{scan_name}' ({len(all_energies)} energy image(s); batch mode processes multi-energy spectrum stacks).")
+            original_energies = np.array(sorted(path_pack.get('energies', [])))
+            if len(original_energies) <= 2:
+                print(f"  [Batch Loader] Skipping spatial map / survey scan '{scan_name}' ({len(original_energies)} energy image(s); batch mode processes multi-energy spectrum stacks).")
                 continue
 
-            spatial_mask = _batch_spatial_mask(path_pack, map_roi)
+            multi_edge = hpc_config is not None and hpc_config.get('strict_multi_edge')
+            spatial_mask = _batch_spatial_mask(path_pack, map_roi, full_coordinates=multi_edge)
 
-            all_energies = np.array(sorted(path_pack['energies']))
+            all_energies = original_energies + energy_shift
             i0_values = np.ones(len(all_energies))
             if not use_internal and x_sorted is not None and y_sorted is not None:
                 i0_values = np.interp(all_energies, x_sorted, y_sorted)
+            elif use_internal and multi_edge:
+                i0_values = hpc_config['internal_i0_values'][scan_idx]
             elif use_internal and i0_settings is not None:
                 original_i0 = np.array([
                     get_mcc_val(path_pack, energy, 1, spatial_mask, strict=True)
-                    for energy in all_energies
+                    for energy in original_energies
                 ])
                 i0_values, od_vals, descriptions, _ = compute_modified_i0(all_energies, original_i0, **i0_settings)
                 if ((i0_settings['do_od'] and od_vals is None)
@@ -303,7 +336,8 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
                         or not np.all(np.isfinite(i0_values))):
                     raise ValueError(f"I0 processing failed for {scan_name}.")
             if hpc_config is not None and (not use_internal or i0_settings is not None):
-                if not np.all(np.isfinite(i0_values)) or np.any(i0_values <= 0):
+                valid_i0 = i0_values[np.isfinite(i0_values)]
+                if (not multi_edge and len(valid_i0) != len(i0_values)) or np.any(valid_i0 <= 0):
                     raise ValueError(f"The selected I0 for {scan_name} must be finite and positive for normalization.")
 
             for det_name in ['sdd1', 'sdd2', 'sdd3', 'sdd4']:
@@ -311,32 +345,47 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
                     continue
 
                 if use_calibration and calib_data and curr_e_min is not None and curr_e_max is not None:
+                    if hpc_config is not None and hpc_config.get('strict_multi_edge'):
+                        params = calib_data[det_name]
+                        low = params['offset']
+                        high = low + 255 * params['gain']
+                        if not np.isfinite(curr_e_min) or not np.isfinite(curr_e_max) or curr_e_min < low or curr_e_max > high:
+                            raise ValueError(f"ROI {curr_e_min}-{curr_e_max} eV is outside the calibrated range "
+                                             f"{low:.1f}-{high:.1f} eV for {det_name}.")
                     ch_start, ch_end = get_calibrated_bounds(curr_e_min, curr_e_max, det_name, calib_data)
                 else:
                     ch_start, ch_end = curr_ch_roi[0], curr_ch_roi[1]
 
                 raw_intensities = []
                 norm_intensities = []
-                for e_idx, energy in enumerate(all_energies):
+                for e_idx, energy in enumerate(original_energies):
                     sdd_filepath = path_pack['sdd_files'][det_name].get(energy)
                     val_raw = np.nan
-                    if sdd_filepath and os.path.exists(sdd_filepath):
+                    if multi_edge and (det_name, energy) in hpc_config['sdd_gaps'][scan_idx]:
+                        pass
+                    elif sdd_filepath and os.path.exists(sdd_filepath):
                         try:
                             data_1d = np.fromfile(sdd_filepath, dtype=np.uint32)
                             num_spectra = len(data_1d) // 256
                             if num_spectra >= spatial_mask.size:
                                 spectra_2d = data_1d[:num_spectra * 256].reshape((num_spectra, 256))
-                                selected_spectra = spectra_2d[spatial_mask]
+                                selected_spectra = spectra_2d[:spatial_mask.size][spatial_mask]
                                 val_raw = np.sum(selected_spectra[:, ch_start:ch_end + 1])
-                        except Exception:
-                            pass
+                            elif multi_edge:
+                                val_raw = np.nan
+                        except Exception as error:
+                            if hpc_config is not None and hpc_config.get('strict_multi_edge'):
+                                raise ValueError(f"Cannot read {det_name} at {energy} eV in {scan_name}: {error}") from error
+                    elif multi_edge:
+                        val_raw = np.nan
                     
                     raw_intensities.append(val_raw)
                     val_norm = np.nan
                     if not np.isnan(val_raw):
-                        mcc_val = get_mcc_val(path_pack, energy, 1, spatial_mask)
+                        mcc_val = (hpc_config['mcc_values'][scan_idx][1][e_idx] if multi_edge
+                                   else get_mcc_val(path_pack, energy, 1, spatial_mask))
                         norm_factor = mcc_val if use_internal and i0_settings is None else i0_values[e_idx]
-                        if norm_factor <= 0: norm_factor = 1.0
+                        if not multi_edge and norm_factor <= 0: norm_factor = 1.0
                         val_norm = val_raw / norm_factor
                     norm_intensities.append(val_norm)
 
@@ -344,13 +393,15 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
                 data_out[f"{det_name}_norm"].append({"scan_name": scan_name, "spectrum_label": spectrum_label, "energies": all_energies, "intensities": np.array(norm_intensities)})
 
             mcc1_raw_list, mcc4_raw_list, mcc4_norm_list = [], [], []
-            for e_idx, energy in enumerate(all_energies):
-                mcc1_val = get_mcc_val(path_pack, energy, 1, spatial_mask)
-                mcc4_val = get_mcc_val(path_pack, energy, 4, spatial_mask)
+            for e_idx, energy in enumerate(original_energies):
+                mcc1_val = (hpc_config['mcc_values'][scan_idx][1][e_idx] if multi_edge
+                            else get_mcc_val(path_pack, energy, 1, spatial_mask))
+                mcc4_val = (hpc_config['mcc_values'][scan_idx][4][e_idx] if multi_edge
+                            else get_mcc_val(path_pack, energy, 4, spatial_mask))
                 mcc1_raw_list.append(mcc1_val)
                 mcc4_raw_list.append(mcc4_val)
                 norm_factor = mcc1_val if use_internal and i0_settings is None else i0_values[e_idx]
-                if norm_factor <= 0: norm_factor = 1.0
+                if not multi_edge and norm_factor <= 0: norm_factor = 1.0
                 mcc4_norm_list.append(mcc4_val / norm_factor)
 
             data_out['mcc1_raw'].append({"scan_name": scan_name, "spectrum_label": spectrum_label, "energies": all_energies, "intensities": np.array(mcc1_raw_list)})
@@ -473,10 +524,14 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
                         calib_params.append(f"{det}: Gain={g:.4f}, Offset={o:.4f} eV")
                 if calib_params:
                     calib_meta_rows.append(f"# SDD Calibration Parameters: {'; '.join(calib_params)}")
+                if energy_shift != 0.0:
+                    calib_meta_rows.append(f"# Energy Shift Applied: {energy_shift:+.2f} eV")
             else:
                 calib_meta_rows = [
                     "# SDD Calibration: Disabled"
                 ]
+                if energy_shift != 0.0:
+                    calib_meta_rows.append(f"# Energy Shift Applied: {energy_shift:+.2f} eV")
 
             rows = []
             rows += [
@@ -506,10 +561,14 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
                 f"# Normalization: {i0_source_label}",
                 f"# SDD Detector Positions: {sdd_pos_str}",
             ]
+            if hpc_config is not None and hpc_config.get('edge_label'):
+                rows.append(f"# Edge: {hpc_config['edge_label']}")
+            if hpc_config is not None and hpc_config.get('strict_multi_edge'):
+                rows.append("# SDD averages use available detectors only; gaps can change which detectors contribute.")
             rows += calib_meta_rows
             rows.append("#")
             
-            ext_i0_col_values = np.interp(scan_energies, x_sorted, y_sorted) if (not use_internal and x_sorted is not None and y_sorted is not None) else None
+            ext_i0_col_values = np.interp(scan_energies + energy_shift, x_sorted, y_sorted) if (not use_internal and x_sorted is not None and y_sorted is not None) else None
 
             rows.append("# Column 1: Calibrated Energy (eV)")
             rows.append("# Column 2: Original Energy (eV)")
@@ -536,18 +595,29 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
             for d in [1, 2, 3, 4]:
                 found = next((ds['intensities'] for ds in active_plot_data[f'sdd{d}_raw'] if ds['scan_name'] == scan_name), None)
                 if found is None:
-                    found = np.zeros(len(scan_energies))
+                    found = np.full(len(scan_energies), np.nan) if hpc_config is not None and hpc_config.get('strict_multi_edge') else np.zeros(len(scan_energies))
                 sdd_raw_data.append(found)
 
             sdd_norm_data = []
             for d in [1, 2, 3, 4]:
                 found = next((ds['intensities'] for ds in active_plot_data[f'sdd{d}_norm'] if ds['scan_name'] == scan_name), None)
                 if found is None:
-                    found = np.zeros(len(scan_energies))
+                    found = np.full(len(scan_energies), np.nan) if hpc_config is not None and hpc_config.get('strict_multi_edge') else np.zeros(len(scan_energies))
                 sdd_norm_data.append(found)
 
-            raw_avg = np.nanmean(sdd_raw_data, axis=0)
-            norm_avg = np.nanmean(sdd_norm_data, axis=0)
+            def available_average(values):
+                values = np.asarray(values)
+                valid = np.isfinite(values)
+                count = valid.sum(axis=0)
+                return np.divide(np.where(valid, values, 0).sum(axis=0), count,
+                                 out=np.full(count.shape, np.nan), where=count > 0)
+
+            if hpc_config is not None and hpc_config.get('strict_multi_edge'):
+                raw_avg = available_average(sdd_raw_data)
+                norm_avg = available_average(sdd_norm_data)
+            else:
+                raw_avg = np.nanmean(sdd_raw_data, axis=0)
+                norm_avg = np.nanmean(sdd_norm_data, axis=0)
             
             mcc1_raw_data = next((ds['intensities'] for ds in active_plot_data['mcc1_raw'] if ds['scan_name'] == scan_name), np.zeros(len(scan_energies)))
             mcc1_used_data = next((ds['intensities'] for ds in active_plot_data['mcc1_used'] if ds['scan_name'] == scan_name), None)
@@ -555,7 +625,7 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
             mcc4_norm_data = next((ds['intensities'] for ds in active_plot_data['mcc4_norm'] if ds['scan_name'] == scan_name), np.zeros(len(scan_energies)))
             
             for i, energy in enumerate(scan_energies):
-                row_vals = [f"{energy:.2f}", f"{energy:.2f}"]
+                row_vals = [f"{energy + energy_shift:.2f}", f"{energy:.2f}"]
                 for d_idx in range(4):
                     row_vals.append(f"{sdd_raw_data[d_idx][i]:.2f}")
                 row_vals.append(f"{raw_avg[i]:.2f}")
@@ -597,16 +667,24 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
     ref_det = 'sdd3' if 'sdd3' in ref_pack.get('sdd_files', {}) else next(iter(ref_pack.get('sdd_files', {}).keys()), 'sdd1')
     
     xrf_spec = np.zeros(256, dtype=float)
+    xrf_count = 0
     try:
         for en, fpath in ref_pack.get('sdd_files', {}).get(ref_det, {}).items():
+            if hpc_config is not None and hpc_config.get('strict_multi_edge') and (ref_det, en) in hpc_config['sdd_gaps'][0]:
+                continue
             if fpath and os.path.exists(fpath):
                 d1d = np.fromfile(fpath, dtype=np.uint32)
                 if len(d1d) >= 256:
                     num_s = len(d1d) // 256
                     d2d = d1d[:num_s*256].reshape((num_s, 256))
                     xrf_spec += d2d.sum(axis=0)
-    except Exception:
-        pass
+                    xrf_count += 1
+    except Exception as error:
+        if hpc_config is not None and hpc_config.get('strict_multi_edge'):
+            raise ValueError(f"Cannot read the XRF inspector spectrum for {ref_det}: {error}") from error
+    if hpc_config is not None and hpc_config.get('strict_multi_edge') and not xrf_count:
+        xrf_spec[:] = np.nan
+        print(f"  [Warning] No complete {ref_det} data is available for the XRF inspector.", file=sys.stderr)
 
     channels = np.arange(256)
     if use_calibration and calib_data and ref_det in calib_data:
@@ -668,7 +746,9 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
     figure_height = max(13.0, 2.0 + 0.25 * len(plot_data['mcc1_raw']))
     fig_raw, axes_raw = plt.subplots(3, 2, figsize=(15 * figure_scale, figure_height * figure_scale))
     roi_label = _batch_roi_label(channel_roi, energy_min, energy_max, use_calibration)
-    fig_raw.suptitle(f"Batch RAW Spectra Comparison\n{roi_label}", fontsize=14, fontweight='bold')
+    edge_label = hpc_config.get('edge_label') if hpc_config is not None else None
+    edge_title = f" ({edge_label})" if edge_label else ""
+    fig_raw.suptitle(f"Batch RAW Spectra Comparison{edge_title}\n{roi_label}", fontsize=14, fontweight='bold')
     ax_list_raw = axes_raw.flatten()
     
     for idx, key in enumerate(raw_keys):
@@ -727,7 +807,7 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
     elif len(i0_fmt_str) > 60 and " (Smoothed" in i0_fmt_str:
         i0_fmt_str = i0_fmt_str.replace(" (Smoothed", "\n(Smoothed")
 
-    fig_norm.suptitle(f"Batch NORMALIZED XANES Comparison\n(I0 Source: {i0_fmt_str})\n{roi_label}", fontsize=12, fontweight='bold')
+    fig_norm.suptitle(f"Batch NORMALIZED XANES Comparison{edge_title}\n(I0 Source: {i0_fmt_str})\n{roi_label}", fontsize=12, fontweight='bold')
     ax_list_norm = axes_norm.flatten()
     
     for idx, key in enumerate(norm_keys):
@@ -836,6 +916,7 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
             if s_val is None or e_val is None: return
 
             status_label.value = "Recalculating batch spectra..."
+            previous_state = current_state.copy()
             try:
                 if use_calibration and calib_data:
                     current_state['energy_min'] = min(s_val, e_val)
@@ -901,8 +982,8 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
                                 y_plot = y_plot + (ds_idx * step)
                             lines[ds_idx].set_ydata(y_plot)
 
-                fig_raw.suptitle(f"Batch RAW Spectra Comparison\n{roi_str}", fontsize=14, fontweight='bold')
-                fig_norm.suptitle(f"Batch NORMALIZED XANES Comparison\n(I0 Source: {i0_fmt_str})\n{roi_str}", fontsize=12, fontweight='bold')
+                fig_raw.suptitle(f"Batch RAW Spectra Comparison{edge_title}\n{roi_str}", fontsize=14, fontweight='bold')
+                fig_norm.suptitle(f"Batch NORMALIZED XANES Comparison{edge_title}\n(I0 Source: {i0_fmt_str})\n{roi_str}", fontsize=12, fontweight='bold')
 
                 for ax in ax_list_raw: ax.relim(); ax.autoscale_view()
                 for ax in ax_list_norm: ax.relim(); ax.autoscale_view()
@@ -912,6 +993,8 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
 
                 status_label.value = f"Updated spectra for {roi_str}!"
             except Exception as ex:
+                if hpc_config is not None and hpc_config.get('strict_multi_edge'):
+                    current_state.update(previous_state)
                 status_label.value = f"Error refreshing: {ex}"
 
         btn_refresh.on_click(on_refresh_click)
@@ -1159,8 +1242,22 @@ def _batch_hpc_setup(data_packs, map_roi, on_start):
     display(widgets.VBox([stage, output]))
 
 
-def plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_roi=None, show_markers=True, use_color=True, auto_element_roi=False, element=None, n_sigma=2.0):
-    """Plot batch spectra with inline calibration and I0 setup in notebooks."""
+def plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_roi=None, show_markers=True, use_color=True, auto_element_roi=False, element=None, n_sigma=2.0, energy_shift=0.0):
+    """Plot batch spectra with inline calibration and I0 setup in notebooks.
+
+    Args:
+        data_packs (list of dict): A list of data packs returned by analyze_sgm_bsky_data_batch.
+        channel_roi (tuple of int, optional): (start_channel, end_channel). Pre-loads initial channel ROI.
+        xrf_roi (tuple of float, optional): (min_eV, max_eV). Pre-loads initial energy ROI in eV.
+        map_roi (tuple/list of float, optional): [x1, x2, y1, y2]. Defaults to the full map.
+        show_markers (bool): Whether to draw markers on the spectral lines.
+        use_color (bool): Whether to use a color palette.
+        auto_element_roi (bool): Fit the first multi-energy stack and share its energy ROI across the batch.
+        element (str, optional): Element override for automatic fitting.
+        n_sigma (float): Gaussian ROI half-width in standard deviations.
+        energy_shift (float): Shift incident-energy coordinates by this many eV.
+            SDD emission-energy calibration and ROI bounds are unchanged. Default is 0.0.
+    """
     if not data_packs:
         print("No scans to plot.", file=sys.stderr)
         return
@@ -1169,12 +1266,12 @@ def plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_roi
         def start(config):
             return _plot_sgm_bsky_data_batch(
                 data_packs, channel_roi, xrf_roi, map_roi, show_markers, use_color,
-                auto_element_roi, element, n_sigma, hpc_config=config
+                auto_element_roi, element, n_sigma, energy_shift, hpc_config=config
             )
         _batch_hpc_setup(data_packs, map_roi, start)
         return
     return _plot_sgm_bsky_data_batch(
         data_packs, channel_roi, xrf_roi, map_roi, show_markers, use_color,
-        auto_element_roi, element, n_sigma
+        auto_element_roi, element, n_sigma, energy_shift
     )
 

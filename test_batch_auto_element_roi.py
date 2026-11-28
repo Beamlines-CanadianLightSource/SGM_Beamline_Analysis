@@ -70,7 +70,7 @@ class BatchAutoElementROITests(unittest.TestCase):
         result = {"xrf_roi": (1000., 1020.), "element": "Si", "edge": "K"}
         fit, _, values = self.run_plot(
             result, auto_element_roi=True, xrf_roi=(200., 400.),
-            map_roi=[0., 1., 0., 1.], element="Si", n_sigma=3.
+            map_roi=[0., 1., 0., 1.], element="Si", n_sigma=3., energy_shift=0.1
         )
         fit.assert_called_once_with(
             self.packs[1], map_roi=[0., 1., 0., 1.],

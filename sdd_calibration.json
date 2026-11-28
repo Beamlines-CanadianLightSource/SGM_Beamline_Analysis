@@ -1,27 +1,26 @@
 {
     "sdd1": {
-        "gain": 10.0382,
-        "offset": -19.3033
+        "gain": 10.1196,
+        "offset": -1.3196
     },
     "sdd2": {
-        "gain": 1.0,
-        "offset": 0.0
+        "gain": 10.1196,
+        "offset": -51.9176
     },
     "sdd3": {
-        "gain": 10.7439,
-        "offset": -22.8966
+        "gain": 10.322,
+        "offset": -32.488
     },
     "sdd4": {
-        "gain": 10.5584,
-        "offset": -14.04
+        "gain": 10.7521,
+        "offset": -23.4563
     },
     "_metadata": {
-        "last_updated": "2026-11-11 10:43:29",
-        "scan_used": "025825_Sodium_metasilicate_si_k_fine_stack\\2026-07-19_025826_stack_data.h5",
+        "last_updated": "2026-11-18 08:18:52",
+        "scan_used": "132959_C_SNAC_1_na_k_fine_stack\\2026-11-17_133001_stack_data.h5",
         "edges_used": [
             "O-K",
-            "Na-K",
-            "Si-K"
+            "Na-K"
         ]
     }
 }

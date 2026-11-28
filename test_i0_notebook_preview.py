@@ -1,5 +1,8 @@
 import unittest
+import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -102,7 +105,126 @@ class I0NotebookPreviewTests(unittest.TestCase):
             self.assertEqual(od_plot.lines[0].get_label(), "OD (BN)")
             find(ui, "Divide by OD").value = False
             self.assertEqual(len(figures[-1].axes), 1)
-            self.assertEqual(len(figures[-1].axes[0].lines), 2)
+            self.assertEqual(len(figures[-1].axes[0].lines), 1)
+
+    def test_notebook_import_paths_prefer_beamline_folder(self):
+        project = Path(__file__).resolve().parent
+        for folder in (project, project.parent):
+            for name in ("SGM_BSky_Data_Analysis.ipynb", "SGM_BSky_Data_Analysis-batch.ipynb",
+                         "SGM_BSky_Data_Analysis-4quad.ipynb"):
+                with self.subTest(notebook=folder / name):
+                    notebook = json.loads((folder / name).read_text(encoding="utf-8"))
+                    source = next("".join(cell["source"]) for cell in notebook["cells"]
+                                  if "candidate_dirs = [" in "".join(cell.get("source", [])))
+                    start = source.index("candidate_dirs = [")
+                    end = source.index("\n\n", start)
+                    for initial_paths in ([], [str(project), str(project.parent)]):
+                        with patch.object(sys, "path", initial_paths.copy()), \
+                             patch.object(os, "getcwd", return_value=str(project.parent)):
+                            exec(source[start:end], {"sys": sys, "os": os})
+                            self.assertEqual(sys.path[0], str(project))
+
+    def test_short_scan_rows_preserve_available_values_and_normalization(self):
+        backend = plotting.plt.get_backend()
+        self.addCleanup(plotting.plt.switch_backend, backend)
+        plotting.plt.switch_backend("module://ipympl.backend_nbagg")
+        self.addCleanup(plotting.plt.close, "all")
+        x, y = np.meshgrid(np.linspace(0, 0.2, 3), np.linspace(0, 0.2, 3))
+        with tempfile.TemporaryDirectory() as folder:
+            spectra = {}
+            mcc = {}
+            for energy, count, value in ((100., 9, 100), (101., 7, 200)):
+                spec = np.zeros((count, 256), dtype=np.uint32)
+                spec[:, 0] = value
+                spectra[energy] = str(Path(folder) / f"sdd_{energy}.bin")
+                spec.tofile(spectra[energy])
+                mcc[energy] = str(Path(folder) / f"mcc_{energy}.csv")
+                Path(mcc[energy]).write_text(
+                    "ch1,ch4\n" + "".join(f"{i},{i * 2}\n" for i in range(1, count + 1)),
+                    encoding="utf-8",
+                )
+            pack = {
+                "scan_name": "short scan", "sample_name": "short scan", "save_dir": folder,
+                "energies": [100., 101.], "x": x.ravel(), "y": y.ravel(),
+                "sdd_files": {"sdd1": spectra}, "mcc_files": mcc,
+            }
+            with patch.object(plotting, "get_ipython", return_value=SimpleNamespace(kernel=object())), \
+                 patch.object(plotting, "display") as display, \
+                 patch.object(plotting.sdd_calib, "load_calibration", return_value=None):
+                plotting.plot_sgm_bsky_data(
+                    pack, as_scatter_plot=True, channel_roi=(0, 0),
+                    mcc_channels=[1, 4], mcc_to_map=[1, 4],
+                )
+                ui = display.call_args.args[0]
+                find(ui, "Preview I0").click()
+                find(ui, "Apply").click()
+                sync = plotting._GLOBAL_SYNC_OBJ
+                ctx = sync.summary_dash.ctx
+                np.testing.assert_allclose(ctx["ext_i0_values"], [5., 4.])
+                np.testing.assert_allclose(ctx["mcc_data"]["mcc4"], [10., 8.])
+                np.testing.assert_allclose(ctx["mcc_maps"]["mcc1"][1, :7], np.arange(1., 8.))
+                self.assertTrue(np.all(np.isnan(ctx["mcc_maps"]["mcc1"][1, 7:])))
+                self.assertTrue(np.all(np.isnan(ctx["stack_maps"]["sdd1"][1, 7:])))
+                sync.summary_dash.update_plots(sync.current_roi, sync.current_poly, sync.mode)
+                np.testing.assert_allclose(sync.summary_dash.mcc_lines_norm[1].get_ydata(), [1., 1.])
+                np.testing.assert_allclose(sync.summary_dash.det_lines_raw["sdd1"].get_ydata(), [900., 1400.])
+                sdd_row = next(row for row in sync.dashboards if row.name == "sdd1")
+                mcc_row = next(row for row in sync.dashboards if row.name == "mcc1")
+                np.testing.assert_allclose(sdd_row.sc_avg.get_array(), [150.] * 7 + [100.] * 2)
+                np.testing.assert_allclose(mcc_row.sc_avg.get_array(), np.arange(1., 10.))
+                sdd_row.update_energy(1)
+                self.assertTrue(np.all(np.ma.getmaskarray(sdd_row.sc_en.get_array())[7:]))
+                sync.force_global_refresh()
+                np.testing.assert_allclose(sync.summary_dash.mcc_lines_norm[1].get_ydata(), [1., 1.])
+                np.testing.assert_allclose(sync.summary_dash.det_lines_raw["sdd1"].get_ydata(), [900., 1400.])
+                np.testing.assert_allclose(sdd_row.sc_avg.get_array(), [150.] * 7 + [100.] * 2)
+                ctx["ext_i0_values"][1] = 0.
+                sync.summary_dash.update_plots(sync.current_roi, sync.current_poly, sync.mode)
+                self.assertTrue(np.isnan(sync.summary_dash.det_lines_norm["sdd1"].get_ydata()[1]))
+                self.assertTrue(np.isnan(sync.summary_dash.mcc_lines_norm[1].get_ydata()[1]))
+                with patch("analyze_sgm_bsky_data.save_last_dir"), \
+                     patch.object(plotting, "get_tk_root", return_value=None), \
+                     patch.object(plotting, "safe_messagebox_showinfo"):
+                    sync.summary_dash.save_summary_csv(None)
+                output = next(Path(folder).glob("*_summary.csv"))
+                rows = [line.split(",") for line in output.read_text(encoding="utf-8-sig").splitlines()
+                        if line and not line.startswith("#")]
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(rows[1][2], "1400.00")
+                self.assertEqual(rows[1][5], "nan")
+                self.assertEqual(rows[1][-2:], ["nan", "nan"])
+                Path(spectra[101.]).write_bytes(b"")
+                sync._last_refresh_roi = None
+                sync.force_global_refresh()
+                sync.broadcast_energy(1)
+                self.assertTrue(np.all(np.isnan(ctx["stack_maps"]["sdd1"][1])))
+                self.assertTrue(np.isnan(sync.summary_dash.det_lines_raw["sdd1"].get_ydata()[1]))
+                self.assertTrue(np.all(np.ma.getmaskarray(sdd_row.sc_en.get_array())))
+
+    def test_short_first_sdd_file_does_not_discard_later_coordinates(self):
+        x, y = np.meshgrid(np.linspace(0, 0.2, 3), np.linspace(0, 0.2, 3))
+        with tempfile.TemporaryDirectory() as folder:
+            spectra, mcc = {}, {}
+            for energy, count in ((100., 7), (101., 9)):
+                spectra[energy] = str(Path(folder) / f"sdd_{energy}.bin")
+                np.ones((count, 256), dtype=np.uint32).tofile(spectra[energy])
+                mcc[energy] = str(Path(folder) / f"mcc_{energy}.csv")
+                Path(mcc[energy]).write_text("ch1\n" + "2\n" * count, encoding="utf-8")
+            pack = {
+                "scan_name": "short first scan", "save_dir": folder, "energies": [100., 101.],
+                "x": x.ravel(), "y": y.ravel(), "sdd_files": {"sdd1": spectra}, "mcc_files": mcc,
+            }
+            with patch.object(plotting, "get_ipython", return_value=SimpleNamespace(kernel=object())), \
+                 patch.object(plotting, "display") as display, \
+                 patch.object(plotting, "Synchronizer", side_effect=KeyboardInterrupt):
+                plotting.plot_sgm_bsky_data(pack, mcc_to_map=[1])
+                ui = display.call_args.args[0]
+                find(ui, "Preview I0").click()
+                with self.assertRaises(KeyboardInterrupt):
+                    find(ui, "Apply").click()
+            self.assertEqual(pack["mcc_maps"]["mcc1"].shape, (2, 9))
+            self.assertTrue(np.all(np.isnan(pack["mcc_maps"]["mcc1"][0, 7:])))
+            np.testing.assert_array_equal(pack["mcc_maps"]["mcc1"][1], np.full(9, 2.))
 
     def test_external_shift_and_multiplication_are_applied(self):
         ui = self.preview(external=True)
@@ -241,6 +363,7 @@ class I0NotebookPreviewTests(unittest.TestCase):
                     canvases = [widget for widget in widgets if isinstance(widget, Canvas)]
                     image_export = next(w for w in widgets if "Save All Images" in getattr(w, "description", ""))
                     self.assertIsNotNone(find(ui, "Image Contrast %:"))
+                    self.assertTrue(find(ui, "Point Size:").disabled)
                     self.assertIsNotNone(find(ui, "Enable Deconv"))
                     self.assertIsNotNone(find(ui, "Hist Scope:"))
                     sync = plotting._GLOBAL_SYNC_OBJ
@@ -263,6 +386,83 @@ class I0NotebookPreviewTests(unittest.TestCase):
                     else:
                         self.assertIn(sync.summary_dash.fig.canvas, canvases)
                         self.assertTrue(any("Save XANES" in getattr(w, "description", "") for w in widgets))
+
+    def test_scatter_point_size_updates_all_maps_and_survives_zoom(self):
+        backend = plotting.plt.get_backend()
+        self.addCleanup(plotting.plt.switch_backend, backend)
+        plotting.plt.switch_backend("module://ipympl.backend_nbagg")
+        self.addCleanup(plotting.plt.close, "all")
+        x, y = np.meshgrid(np.linspace(0, 0.2, 3), np.linspace(0, 0.2, 3))
+        with tempfile.TemporaryDirectory() as folder:
+            spectra = Path(folder) / "sdd1.out"
+            np.arange(9 * 256, dtype=np.uint32).tofile(spectra)
+            mcc = Path(folder) / "mcc.csv"
+            mcc.write_text("ch1\n" + "\n".join(str(v) for v in range(1, 10)), encoding="utf-8")
+            energies = [425., 426.]
+            pack = {
+                "scan_name": "map test", "sample_name": "map test", "save_dir": folder,
+                "energies": energies, "x": x.ravel(), "y": y.ravel(),
+                "sdd_files": {"sdd1": dict.fromkeys(energies, str(spectra))},
+                "mcc_files": dict.fromkeys(energies, str(mcc)),
+                "mcc_data": {e: np.full((9, 1), 4.) for e in energies},
+            }
+            with patch.object(plotting, "get_ipython", return_value=SimpleNamespace(kernel=object())), \
+                 patch.object(plotting, "display") as display:
+                plotting.plot_sgm_bsky_data(pack, as_scatter_plot=True, mcc_to_map=[1])
+                ui = display.call_args.args[0]
+                find(ui, "Preview I0").click()
+                find(ui, "Apply").click()
+
+                sync = plotting._GLOBAL_SYNC_OBJ
+                self.assertEqual({row.name for row in sync.dashboards}, {"sdd1", "mcc1"})
+                slider = find(ui, "Point Size:")
+                self.assertFalse(slider.disabled)
+                self.assertEqual(slider.value, 1.0)
+                artists = [artist for row in sync.dashboards for artist in (row.sc_en, row.sc_avg)]
+                original_sizes = [artist.get_sizes().copy() for artist in artists]
+                original_data = [artist.get_array().copy() for artist in artists]
+                for scale in (0.8, 1.2):
+                    slider.value = scale
+                    for artist, size, data in zip(artists, original_sizes, original_data):
+                        np.testing.assert_allclose(artist.get_sizes(), size * scale ** 2)
+                        np.testing.assert_array_equal(artist.get_array(), data)
+
+                for row in sync.dashboards:
+                    for ax, artist in zip(row.ax[:2], (row.sc_en, row.sc_avg)):
+                        ax.set_xlim(0., 0.1)
+                        ax.set_ylim(0., 0.1)
+                        expected = plotting.compute_optimal_scatter_size(
+                            ax, x.ravel(), y.ravel(), view_xlim=ax.get_xlim(),
+                            view_ylim=ax.get_ylim(), point_scale=1.2,
+                        )
+                        np.testing.assert_allclose(artist.get_sizes(), [expected])
+                slider.value = 1.0
+                for row in sync.dashboards:
+                    for ax, artist in zip(row.ax[:2], (row.sc_en, row.sc_avg)):
+                        expected = plotting.compute_optimal_scatter_size(
+                            ax, x.ravel(), y.ravel(), view_xlim=ax.get_xlim(),
+                            view_ylim=ax.get_ylim(),
+                        )
+                        np.testing.assert_allclose(artist.get_sizes(), [expected])
+
+                from matplotlib.axes import Axes
+                with patch.object(plotting, "get_masked_triangulation", return_value=None), \
+                     patch.object(Axes, "tripcolor", side_effect=ValueError("Invalid triangulation")):
+                    plotting.plot_sgm_bsky_data(pack, as_scatter_plot=False, mcc_to_map=[1])
+                    fallback_ui = display.call_args.args[0]
+                    find(fallback_ui, "Preview I0").click()
+                    find(fallback_ui, "Apply").click()
+                    fallback_sync = plotting._GLOBAL_SYNC_OBJ
+                    fallback_slider = find(fallback_ui, "Point Size:")
+                    self.assertFalse(fallback_slider.disabled)
+                    fallback_artists = [
+                        artist for row in fallback_sync.dashboards
+                        for artist in (row.sc_en, row.sc_avg)
+                    ]
+                    fallback_sizes = [artist.get_sizes().copy() for artist in fallback_artists]
+                    fallback_slider.value = 0.8
+                    for artist, size in zip(fallback_artists, fallback_sizes):
+                        np.testing.assert_allclose(artist.get_sizes(), size * 0.8 ** 2)
 
     def test_external_notebook_browses_and_uses_selected_columns(self):
         pack = self.scan_pack()

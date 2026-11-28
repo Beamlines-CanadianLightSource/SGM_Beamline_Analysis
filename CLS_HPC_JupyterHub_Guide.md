@@ -155,9 +155,10 @@ git clone https://github.com/Beamlines-CanadianLightSource/SGM_Beamline_Analysis
 Whenever new features or bug fixes are pushed to GitHub, simply open a terminal in JupyterLab (File → New → Terminal) and run:
 ```bash
 cd ~/SGM_Beamline_Analysis
-git pull origin main
+git status --short
+git pull --ff-only origin main
 ```
-*(Note: You only need to `cd ~/SGM_Beamline_Analysis` once, followed by `git pull origin main`).*
+If `git status` shows local changes, preserve or reconcile them before pulling. After an update, reload the notebook and restart its kernel so it imports the updated scripts.
 
 ### Step 3: Open Notebook & Select the Kernel
 1. In the JupyterLab file browser on the left, navigate into `SGM_Beamline_Analysis/`.
@@ -187,13 +188,24 @@ Run the `plot_sgm_bsky_data(...)` cell:
   - **`💾 Save XRF (CSV)`**: Exports active ROI Consolidated XRF/XRD spectra.
   - **`🖼️ Save All Images`**: Opens an editable destination in the notebook, defaulting to a scan-specific `Images` folder in preprocessed storage. Click **Save Images** to export detector maps and histograms or **Cancel** to write nothing.
   - **`📦 Save 4D XRF (PyMca)`**: Exports full 4D stack for elemental analysis in PyMca.
-  - **`📊 Save 3D XANES (PCA)`**: Exports 3D normalized stack for PCA/CA.
+  - **`📊 Save 3D XANES (PCA)`**: Opens a panel to choose **I0-normalized (default)** or **Raw** XANES for the 3D PCA/CA stack. Click **Save PCA/CA** to export or **Cancel** to close without saving. Dashboard normalization is unchanged; raw defaults to `*_Raw_PCA-CA.h5`, normalized to `*_PCA-CA.h5`. The saved file updates `saved_pymca_stack` for subsequent PCA/CA cells.
 * **Anti-Overwrite Protection**: All export operations verify if a file with the same name already exists. In headless mode, filenames automatically increment (`_1`, `_2`, `_3`, etc.) so that **your previously saved data is never overwritten**.
 
 ### Batch analysis on HPC
+**One batch (default):** Leave `MULTI_EDGE = False` in the batch-loading cell.
+
 1. Open `SGM_BSky_Data_Analysis-batch.ipynb` and run the setup and batch-loading cells. In the browser, navigate to your project, add individual HDF5 files or **Add Current Folder** to include its subfolders, then click **Load Batch**. Wait for the loaded-scan summary before running the plotting cell.
 2. The plotting setup shows saved SDD calibration details and a representative spectrum labeled by sample, scan, and detector. Choose whether to apply calibration and select internal or external $I_0$. For internal $I_0$, inspect individual scans in the preview; the same processing settings are applied to each scan's own curve. Click **Apply** to use the modifications or **Cancel** to use the original $I_0$.
 3. Click **Save XANES Spectra CSVs** to export. For scans under `<project>/raw/<date>/<scan>/`, files are saved in the matching `<project>/preprocessed/<date>/<scan>/` folder, created if needed. The full paths appear below the button; existing files receive numbered suffixes.
+
+**Multiple edges for one user:** After the user's run is complete, open the batch notebook and run its import/setup cells.
+
+1. In the batch-loading cell, set `MULTI_EDGE = True` and run it. Browse to the user's scan folder and click **Add Current Folder**; the browser finds `.h5` files recursively. Paths and filename patterns do not need to be typed.
+2. Review every suggested edge assignment. Select scans and use **Assign selected** to correct their edge, or **Exclude selected** to omit unrelated files. Resolve every `UNASSIGNED` entry, then click **Configure edges**.
+3. Expand each edge and choose its own internal MCC1 or external I0 file. For an external reference, browse to it, select it, and verify the energy and intensity columns. Set that edge's calibration, ROI and other options; uncheck **Enable edge** to skip it. The scan folder and external files must be accessible to the HPC kernel.
+4. Click **Review settings** and check the scans, exclusions and settings. Then run the plotting cell and click **Confirm and process edges**. Each enabled edge has its own dashboard; click **Save XANES Spectra CSVs** separately in each. Files under `raw` are redirected to the matching `preprocessed` folder, and the final destinations appear in the notebook.
+
+This is an interactive workflow, not an automatic watcher or scheduled job. Settings remain in the current notebook session; when new scans arrive, browse again and review before processing. Multi-edge processing warns and leaves gaps for a whole detector/energy when its SDD file is missing or incomplete; shortened or missing MCC files similarly leave gaps. With internal I0, missing MCC1 also causes normalized gaps; smoothing can extend those gaps to neighboring energies. CSVs contain `nan` for gaps. Invalid I0, insufficient external-I0 coverage, or unavailable required calibration still stops processing. Inspect warnings and acquisition data when interpreting results.
 
 For details, see the batch section of [SGM_BSky_Data_Analysis_Guide.md](SGM_BSky_Data_Analysis_Guide.md).
 

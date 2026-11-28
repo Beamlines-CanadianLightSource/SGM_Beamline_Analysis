@@ -130,7 +130,7 @@ def _browse_batch_scans(data_packs, verbose):
     display(container)
 
 
-def analyze_sgm_bsky_data_batch(file_paths=None, verbose=True):
+def analyze_sgm_bsky_data_batch(file_paths=None, verbose=True, strict=False):
     """
     Loads multiple HDF5 scans in a batch, either from a list of file paths,
     by selecting multiple files, or by selecting a directory containing scans.
@@ -139,6 +139,7 @@ def analyze_sgm_bsky_data_batch(file_paths=None, verbose=True):
         file_paths (list of str, optional): Pre-selected HDF5 file paths.
                                             If None, prompts the user.
         verbose (bool): If True, prints a consolidated summary of all loaded scans.
+        strict (bool): Raise on a missing or failed scan instead of skipping it.
 
     Returns:
         list of dict: A list of loaded data_pack dictionaries, sorted by scan name.
@@ -211,6 +212,8 @@ def analyze_sgm_bsky_data_batch(file_paths=None, verbose=True):
 
     for path in file_paths:
         if not os.path.exists(path):
+            if strict:
+                raise FileNotFoundError(f"File not found: {path}")
             print(f"Warning: File not found at {path}, skipping.", file=sys.stderr)
             continue
         
@@ -219,7 +222,11 @@ def analyze_sgm_bsky_data_batch(file_paths=None, verbose=True):
             data_pack = analyze_sgm_bsky_data(path, verbose=False)
             if data_pack:
                 data_packs.append(data_pack)
+            elif strict:
+                raise ValueError(f"No data was loaded from {path}")
         except Exception as e:
+            if strict:
+                raise RuntimeError(f"Error loading scan at {path}: {e}") from e
             print(f"Error loading scan at {path}: {e}", file=sys.stderr)
 
     # Sort loaded scans alphabetically by scan_name

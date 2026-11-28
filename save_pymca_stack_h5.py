@@ -168,13 +168,70 @@ def load_external_i0(i0_path, target_energies):
         print(f"Error loading external I0 from {i0_path}: {e}", file=sys.stderr)
         return None
 
-def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=None, map_roi=None, external_i0_path=None):
+def _get_export_i0(path_pack, energies, mask, external_i0_path):
+    values = path_pack.get('ext_i0_values')
+    source = "Internal (mcc1 / Au Mesh)"
+    if values is not None:
+        source = path_pack.get('i0_source', 'External')
+    elif external_i0_path:
+        if not os.path.exists(external_i0_path):
+            raise ValueError(f"External I0 file not found: {external_i0_path}")
+        values = load_external_i0(external_i0_path, energies)
+        source = f"External: {os.path.basename(external_i0_path)}"
+    else:
+        mcc_maps = path_pack.get('mcc_maps', {}).get('mcc1')
+        mcc_data = path_pack.get('mcc_data', {})
+        if mcc_maps is not None:
+            maps = np.asarray(mcc_maps, dtype=float)
+            if maps.ndim != 2 or maps.shape[1] > len(mask):
+                raise ValueError("Internal I0 maps do not match the scan pixels.")
+            selected = mask[:maps.shape[1]]
+            if not np.any(selected):
+                raise ValueError("No internal I0 pixels are available in the export ROI.")
+            values = maps[:, selected].mean(axis=1)
+        elif mcc_data.get('mcc1') is not None:
+            values = mcc_data['mcc1']
+        else:
+            channels = path_pack.get('mcc_channel_names', [])
+            mcc1_idx = next(
+                (index for index, name in enumerate(channels)
+                 if str(name).lower().strip() in ('ch1', 'mcc1', '1')), None,
+            )
+            if mcc1_idx is not None:
+                means = []
+                for energy in energies:
+                    table = mcc_data.get(energy)
+                    if table is None or np.asarray(table).size == 0:
+                        means.append(np.nan)
+                        continue
+                    table = np.asarray(table)
+                    if table.ndim == 1:
+                        column = table if len(channels) == 1 else table[mcc1_idx:mcc1_idx + 1]
+                    else:
+                        column = table[:, mcc1_idx]
+                    selected = mask[:len(column)]
+                    means.append(column[selected].mean() if np.any(selected) else np.nan)
+                values = means
+    if values is None:
+        raise ValueError("No I0 is available for normalized export. Select raw export instead.")
+    values = np.asarray(values, dtype=float)
+    if values.shape != (len(energies),) or not np.all(np.isfinite(values)) or not np.any(values):
+        raise ValueError("I0 must contain a usable finite value for every energy. Select raw export or correct the I0 data.")
+    values = np.abs(values)
+    if np.any(values == 0):
+        print("    -> Warning: Zero I0 values use a unity divisor at those energy steps.", file=sys.stderr)
+    values = np.where(values <= 0, 1.0, values)
+    print(f"    -> Using I0 for normalization: {source}")
+    return values, source
+
+
+def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=None, map_roi=None, external_i0_path=None, normalize=True):
     """
-    Converts the analyzed stack data into a PyMca-compatible HDF5 file.
-    
-    Saves each energy step as a separate NXentry (entry_0000, entry_0001, ...).
-    This structure mimics a series of individual scans, which PyMca handles robustly as a stack.
+    Export ROI-summed XANES stacks (Y, X, Energy) for PyMca and PCA/CA.
+    Normalize by the selected I0 by default; normalize=False exports raw intensities.
     """
+    if not isinstance(normalize, (bool, np.bool_)):
+        raise ValueError("normalize must be True (I0-normalized) or False (raw).")
     if not path_pack or not path_pack.get('sdd_files'):
         print("Error: Could not retrieve data paths or no SDD files found.", file=sys.stderr)
         return
@@ -189,12 +246,13 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
         initial_dir = path_pack.get('save_dir') if path_pack.get('save_dir') and path_pack.get('save_dir') != 'N/A' else (os.path.dirname(h5_src) if h5_src else os.getcwd())
         if initial_dir:
             os.makedirs(initial_dir, exist_ok=True)
-        initial_name = os.path.splitext(os.path.basename(h5_src))[0] + "_PCA-CA.h5" if h5_src else "pca_ca_stack.h5"
+        suffix = "_PCA-CA.h5" if normalize else "_Raw_PCA-CA.h5"
+        initial_name = os.path.splitext(os.path.basename(h5_src))[0] + suffix if h5_src else ("pca_ca_stack.h5" if normalize else "raw_pca_ca_stack.h5")
         
         func = getattr(filedialog, 'asksaveasfilename', 'asksaveasfilename') if filedialog else 'asksaveasfilename'
         final_save_path = safe_filedialog_call(
             func,
-            title="Save PyMca-compatible HDF5 Stack",
+            title=f"Save {'I0-normalized' if normalize else 'Raw'} XANES Stack for PCA/CA",
             initialdir=initial_dir,
             initialfile=initial_name,
             defaultextension=".h5",
@@ -203,6 +261,10 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
         
         if not final_save_path:
             final_save_path = get_safe_save_path(initial_dir, initial_name)
+
+    if not final_save_path:
+        print("    -> Save operation cancelled.")
+        return None
 
     # --- Check if file exists and prompt user (only if not already handled by filedialog) ---
     # Note: asksaveasfilename already handles the overwrite prompt, but we keep this for CLI safety
@@ -330,7 +392,26 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
     num_energies = len(all_energies)
     detector_stacks = {det: np.zeros((ny, nx, num_energies), dtype=np.float32) for det in detector_names}
     sum_stack = np.zeros((ny, nx, num_energies), dtype=np.float32)
-    
+
+    i0_values = None
+    i0_source = "None"
+    if normalize:
+        try:
+            i0_values, i0_source = _get_export_i0(path_pack, all_energies, mask, external_i0_path)
+        except ValueError as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return None
+    else:
+        print("    -> Raw XANES export: I0 division is not applied.")
+
+    # Retain the active incident-energy calibration for either export mode.
+    energy_source = i0_source if normalize else path_pack.get('i0_source', 'Internal')
+    energy_shift = 0.0
+    if path_pack.get('i0_calib_enabled') and energy_source not in ('None', 'Unknown') and "Internal" not in energy_source and "mcc" not in energy_source.lower():
+        energy_shift = path_pack.get('i0_energy_shift', 0.0)
+    if normalize and energy_shift:
+        i0_source += f" (Energy Shifted by {energy_shift:+.2f} eV)"
+
     # --- Create HDF5 File ---
     try:
         if not isinstance(final_save_path, (str, bytes, os.PathLike)):
@@ -377,77 +458,15 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
             
             # Final Energy Axis
             final_energies = all_energies.astype(np.float32)
-            if path_pack.get('i0_calib_enabled') and "Internal" not in i0_source and "mcc" not in i0_source.lower():
-                final_energies += path_pack.get('i0_energy_shift', 0.0)
+            final_energies += energy_shift
             
             en_ds = measurement.create_dataset('energy', data=final_energies)
             en_ds.attrs['units'] = 'eV'
             en_ds.attrs['long_name'] = 'Energy (eV)'
             en_ds.attrs['axis'] = 3 
             
-            # --- Handle I0 Normalization ---
-            i0_values = None
-            i0_source = "Internal (mcc1 / Au Mesh)"
-            
-            if 'ext_i0_values' in path_pack and path_pack['ext_i0_values'] is not None:
-                i0_values = path_pack['ext_i0_values']
-                i0_source = path_pack.get('i0_source', 'External')
-                print(f"    -> Using user-selected I0 for normalization: {i0_source}")
-            elif external_i0_path and os.path.exists(external_i0_path):
-                print(f"    -> Using External I0 for normalization: {os.path.basename(external_i0_path)}")
-                i0_values = load_external_i0(external_i0_path, all_energies)
-                i0_source = f"External: {os.path.basename(external_i0_path)}"
-            
-            if i0_values is None:
-                # Use internal mcc1
-                mcc1_means = []
-                mcc_data_dict = path_pack.get('mcc_data', {})
-                mcc_channels = path_pack.get('mcc_channel_names', [])
-                
-                mcc1_idx = -1
-                for idx, name in enumerate(mcc_channels):
-                    if any(k == name.lower().strip() for k in ['ch1', 'mcc1', '1']):
-                        mcc1_idx = idx
-                        break
-                        
-                if mcc1_idx != -1 and mcc_data_dict:
-                    for energy in all_energies:
-                        energy_mcc = mcc_data_dict.get(energy)
-                        if energy_mcc is not None and energy_mcc.shape[0] > 0:
-                            m_mcc = mask[:energy_mcc.shape[0]]
-                            if np.any(m_mcc):
-                                # Check if it's 1D or 2D. Sometimes if only 1 pixel, it's 1D
-                                if len(energy_mcc.shape) > 1:
-                                    mcc1_col = energy_mcc[:, mcc1_idx]
-                                else:
-                                    mcc1_col = np.array([energy_mcc[mcc1_idx]])
-                                mean_val = mcc1_col[m_mcc].mean()
-                                mcc1_means.append(0.0 if np.isnan(mean_val) else mean_val)
-                            else:
-                                mcc1_means.append(0.0)
-                        else:
-                            mcc1_means.append(0.0)
-                
-                if np.any(mcc1_means):
-                    i0_values = np.array(mcc1_means)
-                    print("    -> Using Internal I0 (mcc1 / Au Mesh) for normalization.")
-                else:
-                    print("    -> Warning: No I0 found (mcc1 or external). Results will not be normalized.", file=sys.stderr)
-                    i0_values = np.ones(len(all_energies))
-                    i0_source = "None"
-            
-            # Ensure I0 is positive and avoid division by zero or negative values
-            i0_values = np.abs(i0_values)
-            i0_values = np.where(i0_values <= 0, 1.0, i0_values)
-            
-            # Apply manual energy calibration if enabled (External I0 Only)
-            if path_pack.get('i0_calib_enabled') and "Internal" not in i0_source and "mcc" not in i0_source.lower():
-                shift = path_pack.get('i0_energy_shift', 0.0)
-                if shift != 0:
-                    i0_source += f" (Energy Shifted by {shift:+.2f} eV)"
-                    print(f"    -> Applied manual energy shift: {shift:+.2f} eV")
-            
-            i0_ds = measurement.create_dataset('i0', data=i0_values.astype(np.float32))
+            if i0_values is not None:
+                measurement.create_dataset('i0', data=i0_values.astype(np.float32))
 
             # Store ROI and I0 metadata
             measurement.attrs['channel_roi'] = channel_roi
@@ -456,6 +475,9 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
             if ipfy_val:
                 print(f"    -> [IPFY] IPFY Mode FLAG saved to HDF5 metadata: True")
             measurement.attrs['i0_source'] = i0_source
+            measurement.attrs['normalized'] = "Yes" if normalize else "No"
+            measurement.attrs['xanes_export_mode'] = "normalized" if normalize else "raw"
+            measurement.attrs['incident_energy_shift_ev'] = energy_shift
 
             # --- Metadata Group ---
             meta_group = f.create_group('stack_metadata')
@@ -488,7 +510,9 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
             meta_group.attrs['i0_source'] = i0_source
             meta_group.attrs['nx'] = nx
             meta_group.attrs['ny'] = ny
-            meta_group.attrs['normalized'] = "Yes" if i0_source != "None" else "No"
+            meta_group.attrs['normalized'] = "Yes" if normalize else "No"
+            meta_group.attrs['xanes_export_mode'] = "normalized" if normalize else "raw"
+            meta_group.attrs['incident_energy_shift_ev'] = energy_shift
             meta_group.attrs['roll_shift'] = roll_shift
             meta_group.attrs['x_trim'] = x_trim
             meta_group.attrs['y_trim'] = y_trim
@@ -588,7 +612,8 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
                             grid_2d[iy[valid_map_indices], ix[valid_map_indices]] = spectra_roi[valid_map_indices]
                         
                         # Normalize by I0 for this energy step
-                        grid_2d = grid_2d / i0_values[en_idx]
+                        if i0_values is not None:
+                            grid_2d = grid_2d / i0_values[en_idx]
                         
                         flipped_grid = np.flipud(grid_2d)
                         
@@ -648,7 +673,7 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
             measurement.attrs['i0_source'] = str(i0_source)
             const_offset_h5 = path_pack.get('i0_const_offset', 0.0)
             const_op_h5 = path_pack.get('i0_const_op', 'Add')
-            if const_offset_h5 != 0.0:
+            if normalize and const_offset_h5 != 0.0:
                 measurement.attrs['i0_constant_offset'] = float(const_offset_h5)
                 measurement.attrs['i0_constant_op'] = str(const_op_h5)
                 if const_op_h5 == "Multiply":
@@ -676,6 +701,7 @@ if __name__ == '__main__':
     parser.add_argument("channel_roi_end", type=int, help="The end channel for the ROI sum.")
     parser.add_argument("--map_roi", type=float, nargs=4, metavar=('X1', 'X2', 'Y1', 'Y2'),
                         help="Define a rectangular spatial ROI for spectrum calculations, e.g., --map_roi -1 1 -0.5 0.5")
+    parser.add_argument("--raw", action="store_true", help="Export raw XANES without I0 division (default: I0-normalized).")
 
     args = parser.parse_args()
     
@@ -699,6 +725,7 @@ if __name__ == '__main__':
         save_pymca_stack_h5(path_pack, 
                             output_path=args.output_h5_path, 
                             channel_roi=(args.channel_roi_start, args.channel_roi_end),
-                            map_roi=current_map_roi) # Pass map_roi, even if not directly used for 4D cube
+                            map_roi=current_map_roi,
+                            normalize=not args.raw)
     else:
         print("Failed to analyze stack. Aborting save to PyMca HDF5.", file=sys.stderr)

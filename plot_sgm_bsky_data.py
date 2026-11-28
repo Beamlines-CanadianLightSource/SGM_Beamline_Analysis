@@ -796,17 +796,38 @@ def get_dynamic_mask(cx, cy, xt, yt, roi=None, poly=None):
         mask &= (cx >= x1) & (cx <= x2) & (cy >= y1) & (cy <= y2)
     return mask
 
-def compute_optimal_scatter_size(ax, x, y, view_xlim=None, view_ylim=None):
+def _present_sum_and_count(values, axis):
+    valid = np.isfinite(values)
+    return np.sum(np.where(valid, values, 0), axis=axis), np.sum(valid, axis=axis)
+
+
+def _present_mean(values, axis):
+    total, count = _present_sum_and_count(values, axis)
+    return np.divide(total, count, out=np.full(np.shape(total), np.nan, dtype=float), where=count > 0)
+
+
+def _average_map(context, name, num_energies):
+    sums = context['avg_maps'].get(name)
+    if sums is None:
+        return np.full(context['x_coords'].size, np.nan, dtype=float)
+    counts = context.get('avg_map_counts', {}).get(name)
+    if counts is None:
+        return sums / max(num_energies, 1)
+    return np.divide(sums, counts, out=np.full(np.shape(sums), np.nan, dtype=float), where=counts > 0)
+
+
+def compute_optimal_scatter_size(ax, x, y, view_xlim=None, view_ylim=None, point_scale=1.0):
     """
     Computes the optimal Matplotlib scatter marker area `s` (in points^2) so that
     each square marker ('s') matches one physical scan pixel on `ax`.
     Prevents oversized default markers (s=36 pt^2) from overlapping across pixels
     in high-resolution bidirectional (serpentine) scans, which otherwise causes
     shifted ghost/shadow duplicates between even (L->R) and odd (R->L) scan rows.
+    point_scale multiplies the square's side length after automatic sizing.
     """
     try:
         if x is None or y is None or len(x) < 2 or len(y) < 2:
-            return 4.0
+            return 4.0 * point_scale ** 2
 
         dx_arr = np.abs(np.diff(x))
         valid_dx = dx_arr[dx_arr > 1e-5]
@@ -817,7 +838,7 @@ def compute_optimal_scatter_size(ax, x, y, view_xlim=None, view_ylim=None):
         step_y = float(np.median(valid_dy)) if valid_dy.size > 0 else 0.0
 
         if step_x <= 0.0 and step_y <= 0.0:
-            return 4.0
+            return 4.0 * point_scale ** 2
         step_x = step_x if step_x > 0.0 else step_y
         step_y = step_y if step_y > 0.0 else step_x
         step = min(step_x, step_y)
@@ -836,11 +857,11 @@ def compute_optimal_scatter_size(ax, x, y, view_xlim=None, view_ylim=None):
 
         pt_per_mm = min(w_pt / max(x_span, step_x), h_pt / max(y_span, step_y))
         side_pt = step * pt_per_mm * 1.02
-        return float(np.clip(side_pt ** 2, 0.04, 36.0))
+        return float(np.clip(side_pt ** 2, 0.04, 36.0) * point_scale ** 2)
     except Exception:
-        return 1.0
+        return 1.0 * point_scale ** 2
 
-def attach_dynamic_scatter_resizer(ax, scatter_artist, x, y):
+def attach_dynamic_scatter_resizer(ax, scatter_artist, x, y, point_scale_getter=None):
     """
     Updates the scatter marker size dynamically when the user zooms or pans the map axis.
     """
@@ -850,14 +871,17 @@ def attach_dynamic_scatter_resizer(ax, scatter_artist, x, y):
             return
         state['updating'] = True
         try:
-            new_s = compute_optimal_scatter_size(ax, x, y, view_xlim=ax.get_xlim(), view_ylim=ax.get_ylim())
+            point_scale = point_scale_getter() if point_scale_getter is not None else 1.0
+            new_s = compute_optimal_scatter_size(
+                ax, x, y, view_xlim=ax.get_xlim(), view_ylim=ax.get_ylim(),
+                point_scale=point_scale
+            )
             scatter_artist.set_sizes([new_s])
-        except Exception:
-            pass
         finally:
             state['updating'] = False
     ax.callbacks.connect('xlim_changed', _on_lims_change)
     ax.callbacks.connect('ylim_changed', _on_lims_change)
+    return _on_lims_change
 
 def generate_gaussian_psf(fwhm_x, fwhm_y, shape=(15, 15)):
     """Generates a normalized 2D Gaussian PSF."""
@@ -998,6 +1022,7 @@ class Synchronizer:
         self.auto_element_roi_info = None
         self.auto_roi_label = None
         self.contrast_percentiles = (0.0, 100.0)
+        self.point_size_scale = 1.0
         self.use_log = False 
         self.use_log_spec = False # New: Log scale for spectra
         self.hist_scope = 'full' # 'full', 'roi', or 'both'
@@ -1404,6 +1429,12 @@ class Synchronizer:
         for d in self.dashboards:
             d.fig.canvas.draw_idle()
 
+    def broadcast_point_size(self, point_scale):
+        self.point_size_scale = point_scale
+        for d in self.dashboards:
+            d.update_point_size()
+            d.fig.canvas.draw_idle()
+
     def broadcast_log(self, use_log):
         """Toggles log scale for all map plots."""
         self.use_log = use_log
@@ -1474,7 +1505,7 @@ class Synchronizer:
             roll_shift = master_ctx.get('roll_shift', 0)
             
             for det in det_names:
-                master_ctx['avg_maps'][det] = None
+                master_ctx['stack_maps'][det].fill(np.nan)
                 
                 # Determine channel bounds for this detector
                 if self.use_sdd_calib:
@@ -1496,9 +1527,11 @@ class Synchronizer:
                             if roll_shift != 0: s2d = np.roll(s2d, shift=roll_shift, axis=0)
                             inten = np.sum(s2d[:, ch_slice], axis=1)
                             master_ctx['stack_maps'][det][e_idx, :num_s] = inten
-                            if master_ctx['avg_maps'][det] is None: master_ctx['avg_maps'][det] = inten.copy()
-                            else: master_ctx['avg_maps'][det] += inten
-                        except: pass
+                        except Exception as e:
+                            print(f"  [Error] Failed to refresh {det} at {energy} eV: {e}")
+                sums, counts = _present_sum_and_count(master_ctx['stack_maps'][det], axis=0)
+                master_ctx['avg_maps'][det] = sums
+                master_ctx['avg_map_counts'][det] = counts
 
             # 2. Update all row dashboards with the new context
             for d in self.dashboards:
@@ -1537,6 +1570,7 @@ class DashboardRow:
         self.rep_e = sync_obj.all_energies[sync_obj.energy_idx]
         self.line_spec, self.rect_patch, self.poly_line, self.span_vspan = None, None, None, None
         self.sc_en, self.sc_avg = None, None
+        self.scatter_size_updaters = []
         self.s2d_rep = None 
         self.is_mcc = name.startswith('mcc')
         self.selector_rect, self.selector_poly, self.selector_span = None, None, None
@@ -1550,19 +1584,23 @@ class DashboardRow:
 
         p = self.ctx['path_pack']['sdd_files'][self.name].get(self.rep_e)
         if not p or not os.path.exists(p):
-            self.s2d_rep = np.zeros((self.ctx['x_coords'].size, 256), dtype=np.uint32)
+            self.s2d_rep = np.full((self.ctx['x_coords'].size, 256), np.nan)
             return
         try:
             with open(p, 'rb') as f:
                 d1d = np.fromfile(f, dtype=np.uint32)
             num_s = min(len(d1d) // 256, self.ctx['x_coords'].size)
-            self.s2d_rep = d1d[:num_s * 256].reshape((num_s, 256))
-            if self.ctx['roll_shift'] != 0: 
-                self.s2d_rep = np.roll(self.s2d_rep, shift=self.ctx['roll_shift'], axis=0)
+            data = d1d[:num_s * 256].reshape((num_s, 256))
+            if self.ctx['roll_shift'] != 0:
+                data = np.roll(data, shift=self.ctx['roll_shift'], axis=0)
+            if num_s == self.ctx['x_coords'].size:
+                self.s2d_rep = data
+            else:
+                self.s2d_rep = np.full((self.ctx['x_coords'].size, 256), np.nan)
+                self.s2d_rep[:num_s] = data
         except Exception as e:
             print(f"Error loading data for {self.name} at {self.rep_e} eV: {e}")
-            if not hasattr(self, 's2d_rep') or self.s2d_rep is None:
-                self.s2d_rep = np.zeros((self.ctx['x_coords'].size, 256), dtype=np.uint32)
+            self.s2d_rep = np.full((self.ctx['x_coords'].size, 256), np.nan)
 
     def update_contrast(self):
         """Re-calculates color limits and normalization (linear/log)."""
@@ -1571,6 +1609,9 @@ class DashboardRow:
         
         # Energy Map
         data = self.sc_en.get_array()
+        if data is not None:
+            data = np.ma.asarray(data).compressed()
+            data = data[np.isfinite(data)]
         if data is not None and len(data) > 0:
             vmin = np.nanpercentile(data, self.sync.contrast_percentiles[0])
             vmax = np.nanpercentile(data, self.sync.contrast_percentiles[1])
@@ -1587,6 +1628,9 @@ class DashboardRow:
         # Average Map
         if self.sc_avg:
             data_avg = self.sc_avg.get_array()
+            if data_avg is not None:
+                data_avg = np.ma.asarray(data_avg).compressed()
+                data_avg = data_avg[np.isfinite(data_avg)]
             if data_avg is not None and len(data_avg) > 0:
                 vmin = np.nanpercentile(data_avg, self.sync.contrast_percentiles[0])
                 vmax = np.nanpercentile(data_avg, self.sync.contrast_percentiles[1])
@@ -1598,6 +1642,10 @@ class DashboardRow:
                 else:
                     norm = Normalize(vmin=vmin, vmax=vmax, clip=True)
                 self.sc_avg.set_norm(norm)
+
+    def update_point_size(self):
+        for update_size in self.scatter_size_updaters:
+            update_size(None)
 
     def update_energy(self, new_idx):
         self.rep_e = self.sync.all_energies[new_idx]
@@ -1629,10 +1677,12 @@ class DashboardRow:
                 if len(data) == self.sc_en.get_array().size:
                     self.sc_en.set_array(data)
                     # Apply contrast scaling
-                    vmin = np.nanpercentile(data, self.sync.contrast_percentiles[0])
-                    vmax = np.nanpercentile(data, self.sync.contrast_percentiles[1])
-                    if vmin == vmax: vmax = vmin + 1.0
-                    self.sc_en.set_clim(vmin, vmax)
+                    finite = data[np.isfinite(data)]
+                    if finite.size:
+                        vmin = np.percentile(finite, self.sync.contrast_percentiles[0])
+                        vmax = np.percentile(finite, self.sync.contrast_percentiles[1])
+                        if vmin == vmax: vmax = vmin + 1.0
+                        self.sc_en.set_clim(vmin, vmax)
                 
                 det_id = int(self.name.replace('sdd','')) if 'sdd' in self.name else None
                 title_name = (get_sdd_label(det_id, self.ctx) if det_id else 
@@ -1645,11 +1695,7 @@ class DashboardRow:
         if self.sc_avg and not self.is_mcc:
             try:
                 # Calculate average by dividing sum by number of energies
-                num_en = max(len(self.sync.all_energies), 1)
-                avg_map_raw = self.ctx['avg_maps'].get(self.name)
-                if avg_map_raw is None:
-                    avg_map_raw = np.zeros(self.ctx['x_coords'].size, dtype=np.float32)
-                avg_data = avg_map_raw[tm] / num_en
+                avg_data = _average_map(self.ctx, self.name, len(self.sync.all_energies))[tm]
                 if self.sync.use_deconv:
                     avg_data = apply_deconvolution_to_map(
                         self.ctx['x_coords'][:len(avg_data)][tm],
@@ -1970,8 +2016,8 @@ class DashboardRow:
             self.ax[2].set_xlabel("Energy (eV)")
 
         if np.any(m):
-            data = np.sum(self.s2d_rep[m], axis=0)
-            data = np.nan_to_num(data)
+            data, count = _present_sum_and_count(self.s2d_rep[m], axis=0)
+            data = np.where(count > 0, data, np.nan)
             if self.line_spec: 
                 self.line_spec.set_data(x_axis, data)
         else:
@@ -1981,7 +2027,7 @@ class DashboardRow:
         # Completely manual scaling to prevent X-axis expansion
         self.ax[2].relim()
         data = self.line_spec.get_ydata()
-        ymax = np.nanmax(data) if len(data) > 0 else 0
+        ymax = np.max(data[np.isfinite(data)]) if np.any(np.isfinite(data)) else 0
         
         if self.sync.use_log_spec:
             self.ax[2].set_yscale('log')
@@ -2060,8 +2106,10 @@ class DashboardRow:
             path_en_tif = get_safe_save_path(target_dir, f"{os.path.basename(base_png_no_ext)}.tiff")
         
         data_en = m_rep[tm]
-        vmin = np.nanpercentile(data_en, p_low) if len(data_en) > 0 else 0
-        vmax = np.nanpercentile(data_en, p_high) if len(data_en) > 0 else 1
+        if not np.any(np.isfinite(data_en)):
+            raise ValueError(f"No valid {self.name} data to export at {self.rep_e} eV.")
+        vmin = np.nanpercentile(data_en, p_low)
+        vmax = np.nanpercentile(data_en, p_high)
         if vmin == vmax: vmax = vmin + 1.0
 
         if self.sync.use_log:
@@ -2077,7 +2125,7 @@ class DashboardRow:
         y_en_tm = self.ctx['y_coords'][:len(m_rep)][tm]
         as_scatter = self.ctx.get('as_scatter_plot', False)
         if as_scatter:
-            s_en = compute_optimal_scatter_size(ax_en, x_en_tm, y_en_tm)
+            s_en = compute_optimal_scatter_size(ax_en, x_en_tm, y_en_tm, point_scale=self.sync.point_size_scale)
             ax_en.scatter(x_en_tm, y_en_tm, c=m_rep[tm], s=s_en,
                           cmap=cmap, norm=norm, marker='s', edgecolors='none', rasterized=True)
         else:
@@ -2090,7 +2138,7 @@ class DashboardRow:
                     ax_en.tripcolor(x_en_tm, y_en_tm, m_rep[tm], 
                                      shading='gouraud', edgecolors='none', rasterized=True, cmap=cmap, norm=norm)
             except Exception:
-                s_en = compute_optimal_scatter_size(ax_en, x_en_tm, y_en_tm)
+                s_en = compute_optimal_scatter_size(ax_en, x_en_tm, y_en_tm, point_scale=self.sync.point_size_scale)
                 ax_en.scatter(x_en_tm, y_en_tm, c=m_rep[tm], s=s_en,
                               cmap=cmap, norm=norm, marker='s', edgecolors='none', rasterized=True)
         det_id = int(self.name.replace('sdd','')) if 'sdd' in self.name else None
@@ -2117,11 +2165,7 @@ class DashboardRow:
         if os.path.exists(path_avg_tif):
             path_avg_tif = get_safe_save_path(target_dir, f"{os.path.basename(base_avg_no_ext)}.tiff")
         
-        num_en = max(len(self.sync.all_energies), 1)
-        avg_map_raw = self.ctx['avg_maps'].get(self.name)
-        if avg_map_raw is None:
-            avg_map_raw = np.zeros(self.ctx['x_coords'].size, dtype=np.float32)
-        m_avg = avg_map_raw / num_en
+        m_avg = _average_map(self.ctx, self.name, len(self.sync.all_energies))
         data_avg = m_avg[tm]
         vmin = np.nanpercentile(data_avg, p_low) if len(data_avg) > 0 else 0
         vmax = np.nanpercentile(data_avg, p_high) if len(data_avg) > 0 else 1
@@ -2139,7 +2183,7 @@ class DashboardRow:
         x_avg_tm = self.ctx['x_coords'][:len(m_avg)][tm]
         y_avg_tm = self.ctx['y_coords'][:len(m_avg)][tm]
         if as_scatter:
-            s_avg = compute_optimal_scatter_size(ax_avg, x_avg_tm, y_avg_tm)
+            s_avg = compute_optimal_scatter_size(ax_avg, x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale)
             ax_avg.scatter(x_avg_tm, y_avg_tm, c=m_avg[tm], s=s_avg,
                            cmap=cmap, norm=norm, marker='s', edgecolors='none', rasterized=True)
         else:
@@ -2152,7 +2196,7 @@ class DashboardRow:
                     ax_avg.tripcolor(x_avg_tm, y_avg_tm, m_avg[tm], 
                                      shading='gouraud', edgecolors='none', rasterized=True, cmap=cmap, norm=norm)
             except Exception:
-                s_avg = compute_optimal_scatter_size(ax_avg, x_avg_tm, y_avg_tm)
+                s_avg = compute_optimal_scatter_size(ax_avg, x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale)
                 ax_avg.scatter(x_avg_tm, y_avg_tm, c=m_avg[tm], s=s_avg,
                                cmap=cmap, norm=norm, marker='s', edgecolors='none', rasterized=True)
         ax_avg.set_aspect('equal'); ax_avg.axis('off')
@@ -2372,10 +2416,12 @@ class DashboardRow:
             
         as_scatter = self.ctx.get('as_scatter_plot', False)
         if as_scatter:
-            s_en = compute_optimal_scatter_size(self.ax[0], x_rep_tm, y_rep_tm)
+            s_en = compute_optimal_scatter_size(self.ax[0], x_rep_tm, y_rep_tm, point_scale=self.sync.point_size_scale)
             self.sc_en = self.ax[0].scatter(x_rep_tm, y_rep_tm,
                                             c=m_rep_plot, s=s_en, cmap=cmap, marker='s', edgecolors='none', rasterized=True)
-            attach_dynamic_scatter_resizer(self.ax[0], self.sc_en, x_rep_tm, y_rep_tm)
+            self.scatter_size_updaters.append(attach_dynamic_scatter_resizer(
+                self.ax[0], self.sc_en, x_rep_tm, y_rep_tm, lambda: self.sync.point_size_scale
+            ))
         else:
             tri_en = get_masked_triangulation(x_rep_tm, y_rep_tm)
             if tri_en is not None:
@@ -2386,10 +2432,12 @@ class DashboardRow:
                     self.sc_en = self.ax[0].tripcolor(x_rep_tm, y_rep_tm, m_rep_plot,
                                                 shading='gouraud', edgecolors='none', rasterized=True, cmap=cmap)
                 except Exception:
-                    s_en = compute_optimal_scatter_size(self.ax[0], x_rep_tm, y_rep_tm)
+                    s_en = compute_optimal_scatter_size(self.ax[0], x_rep_tm, y_rep_tm, point_scale=self.sync.point_size_scale)
                     self.sc_en = self.ax[0].scatter(x_rep_tm, y_rep_tm,
                                                     c=m_rep_plot, s=s_en, cmap=cmap, marker='s', edgecolors='none', rasterized=True)
-                    attach_dynamic_scatter_resizer(self.ax[0], self.sc_en, x_rep_tm, y_rep_tm)
+                    self.scatter_size_updaters.append(attach_dynamic_scatter_resizer(
+                        self.ax[0], self.sc_en, x_rep_tm, y_rep_tm, lambda: self.sync.point_size_scale
+                    ))
         plt.colorbar(self.sc_en, ax=self.ax[0]); self.ax[0].set_aspect('equal')
         
         # Explicitly set limits to the data range to avoid expansion from patches
@@ -2408,11 +2456,7 @@ class DashboardRow:
         self.ax[0].set_ylabel("Y (mm)")
         
         if not is_single_energy and self.ax[1] is not None:
-            num_en = max(len(self.sync.all_energies), 1)
-            avg_map_raw = self.ctx['avg_maps'].get(self.name)
-            if avg_map_raw is None:
-                avg_map_raw = np.zeros(self.ctx['x_coords'].size, dtype=np.float32)
-            m_avg = avg_map_raw / num_en
+            m_avg = _average_map(self.ctx, self.name, len(self.sync.all_energies))
             m_avg_plot = m_avg[tm]
             x_avg_tm = self.ctx['x_coords'][:len(m_avg)][tm]
             y_avg_tm = self.ctx['y_coords'][:len(m_avg)][tm]
@@ -2427,10 +2471,12 @@ class DashboardRow:
                 )
                 
             if as_scatter:
-                s_avg = compute_optimal_scatter_size(self.ax[1], x_avg_tm, y_avg_tm)
+                s_avg = compute_optimal_scatter_size(self.ax[1], x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale)
                 self.sc_avg = self.ax[1].scatter(x_avg_tm, y_avg_tm,
                                                  c=m_avg_plot, s=s_avg, cmap=cmap, marker='s', edgecolors='none', rasterized=True)
-                attach_dynamic_scatter_resizer(self.ax[1], self.sc_avg, x_avg_tm, y_avg_tm)
+                self.scatter_size_updaters.append(attach_dynamic_scatter_resizer(
+                    self.ax[1], self.sc_avg, x_avg_tm, y_avg_tm, lambda: self.sync.point_size_scale
+                ))
             else:
                 tri_avg = get_masked_triangulation(x_avg_tm, y_avg_tm)
                 if tri_avg is not None:
@@ -2441,10 +2487,12 @@ class DashboardRow:
                         self.sc_avg = self.ax[1].tripcolor(x_avg_tm, y_avg_tm, m_avg_plot,
                                                      shading='gouraud', edgecolors='none', rasterized=True, cmap=cmap)
                     except Exception:
-                        s_avg = compute_optimal_scatter_size(self.ax[1], x_avg_tm, y_avg_tm)
+                        s_avg = compute_optimal_scatter_size(self.ax[1], x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale)
                         self.sc_avg = self.ax[1].scatter(x_avg_tm, y_avg_tm,
                                                          c=m_avg_plot, s=s_avg, cmap=cmap, marker='s', edgecolors='none', rasterized=True)
-                        attach_dynamic_scatter_resizer(self.ax[1], self.sc_avg, x_avg_tm, y_avg_tm)
+                        self.scatter_size_updaters.append(attach_dynamic_scatter_resizer(
+                            self.ax[1], self.sc_avg, x_avg_tm, y_avg_tm, lambda: self.sync.point_size_scale
+                        ))
             plt.colorbar(self.sc_avg, ax=self.ax[1]); self.ax[1].set_aspect('equal')
             
             if np.any(tm):
@@ -2521,7 +2569,8 @@ class DashboardRow:
 
         # Calculate initial spectrum for the ROI
         if np.any(m_roi):
-            s_sum = np.sum(self.s2d_rep[m_roi], axis=0)
+            s_sum, count = _present_sum_and_count(self.s2d_rep[m_roi], axis=0)
+            s_sum = np.where(count > 0, s_sum, np.nan)
         else:
             s_sum = np.zeros(256)
 
@@ -2572,6 +2621,7 @@ class SummaryDashboard:
     def __init__(self, sync_obj, context):
         self.sync, self.ctx = sync_obj, context
         self.image_export_panel = widgets.VBox([])
+        self.pca_export_panel = widgets.VBox([])
         self.fig, self.ax = None, []
         self.btn_theme = None
         self.det_lines_raw = {}
@@ -2625,11 +2675,11 @@ class SummaryDashboard:
                 # Slice only the pixels in the mask and sum across pixels
                 m_slice = mask_flat[:stack_data.shape[1]]
                 if np.any(m_slice):
-                    data = np.sum(stack_data[:, m_slice], axis=1)
+                    totals, counts = _present_sum_and_count(stack_data[:, m_slice], axis=1)
+                    data = np.where(counts > 0, totals, np.nan)
                 else:
                     data = np.zeros(stack_data.shape[0])
                 
-                data = np.nan_to_num(data)
                 line.set_ydata(data)
                 raw_summaries[det] = data
         except Exception as e:
@@ -2643,15 +2693,13 @@ class SummaryDashboard:
 
         # Calculate new averages from fresh sums
         if raw_summaries:
-            raw_avg_all = np.nanmean(list(raw_summaries.values()), axis=0)
-            raw_avg_all = np.nan_to_num(raw_avg_all)
+            raw_avg_all = _present_mean(np.asarray(list(raw_summaries.values())), axis=0)
             if self.avg_line_raw:
                 self.avg_line_raw.set_ydata(raw_avg_all)
 
             raw_sel_list = [raw_summaries[d] for d in selected_dets if d in raw_summaries]
             if raw_sel_list:
-                raw_avg_sel = np.nanmean(raw_sel_list, axis=0)
-                raw_avg_sel = np.nan_to_num(raw_avg_sel)
+                raw_avg_sel = _present_mean(np.asarray(raw_sel_list), axis=0)
             else:
                 raw_avg_sel = raw_avg_all
 
@@ -2673,12 +2721,8 @@ class SummaryDashboard:
                 mcc_key = f'mcc{ch}'
                 if mcc_key in self.ctx['mcc_maps']:
                     mcc_array = self.ctx['mcc_maps'][mcc_key]
-                    means = []
-                    for e_idx in range(mcc_array.shape[0]):
-                        m_pixels = mcc_array[e_idx, mask]
-                        means.append(np.mean(m_pixels) if np.any(mask) else 0.0)
-                    
-                    data = np.array(means)
+                    data = (_present_mean(mcc_array[:, mask], axis=1) if np.any(mask)
+                            else np.zeros(mcc_array.shape[0]))
                     mcc_summaries_raw[ch] = data
                     if ch == 1: mcc1_data = data
                     
@@ -2696,7 +2740,9 @@ class SummaryDashboard:
             active_i0 = np.abs(mcc1_data.copy())
 
         if active_i0 is not None:
-            i0_safe = np.where(active_i0 <= 0, 1.0, active_i0)
+            i0_safe = np.where(np.isfinite(active_i0) & (active_i0 > 0), active_i0, np.nan)
+            if getattr(self, 'ext_i0_line_norm', None) is not None:
+                self.ext_i0_line_norm.set_ydata(np.where(np.isfinite(i0_safe), 1.0, np.nan))
             norm_summaries_dict = {}
             try:
                 for det, line in self.det_lines_norm.items():
@@ -2706,9 +2752,9 @@ class SummaryDashboard:
                     if getattr(self.sync, 'ipfy_mode', False):
                         # Invert and shift to make positive with a 500 unit baseline
                         norm_data = -norm_data
-                        offset = np.abs(np.min(norm_data)) + 500
+                        finite = norm_data[np.isfinite(norm_data)]
+                        offset = np.abs(np.min(finite)) + 500 if finite.size else 0
                         norm_data += offset
-                    norm_data = np.nan_to_num(norm_data)
                     line.set_ydata(norm_data)
                     norm_summaries_dict[det] = norm_data
             except Exception as e:
@@ -2716,15 +2762,13 @@ class SummaryDashboard:
             
             try:
                 if norm_summaries_dict:
-                    norm_avg_all = np.nanmean(list(norm_summaries_dict.values()), axis=0)
-                    norm_avg_all = np.nan_to_num(norm_avg_all)
+                    norm_avg_all = _present_mean(np.asarray(list(norm_summaries_dict.values())), axis=0)
                     if self.avg_line_norm:
                         self.avg_line_norm.set_ydata(norm_avg_all)
 
                     norm_sel_list = [norm_summaries_dict[d] for d in selected_dets if d in norm_summaries_dict]
                     if norm_sel_list:
-                        norm_avg_sel = np.nanmean(norm_sel_list, axis=0)
-                        norm_avg_sel = np.nan_to_num(norm_avg_sel)
+                        norm_avg_sel = _present_mean(np.asarray(norm_sel_list), axis=0)
                     else:
                         norm_avg_sel = norm_avg_all
 
@@ -2745,7 +2789,6 @@ class SummaryDashboard:
                 for ch, line in self.mcc_lines_norm.items():
                     if line:
                         norm_mcc = mcc_summaries_raw[ch] / i0_safe
-                        norm_mcc = np.nan_to_num(norm_mcc)
                         line.set_ydata(norm_mcc)
             except Exception as e:
                 print(f"  [Summary] Error in MCC Lines: {e}")
@@ -2875,7 +2918,8 @@ class SummaryDashboard:
             # 1. SDD Summaries
             for det in self.ctx['detector_names']:
                 # Re-sum from the LIVE stack_maps (updated during ROI drag)
-                current_summary[det] = np.sum(self.ctx['stack_maps'][det][:, mask], axis=1)
+                totals, counts = _present_sum_and_count(self.ctx['stack_maps'][det][:, mask], axis=1)
+                current_summary[det] = np.where(counts > 0, totals, np.nan)
             
             # 2. MCC Summaries
             if self.ctx['mcc_channels']:
@@ -2883,10 +2927,8 @@ class SummaryDashboard:
                     mcc_key = f'mcc{ch}'
                     if mcc_key in self.ctx['mcc_maps']:
                         mcc_array = self.ctx['mcc_maps'][mcc_key]
-                        means = []
-                        for e_idx in range(mcc_array.shape[0]):
-                            means.append(np.mean(mcc_array[e_idx, mask]) if np.any(mask) else 0.0)
-                        current_mcc[mcc_key] = means
+                        current_mcc[mcc_key] = (_present_mean(mcc_array[:, mask], axis=1) if np.any(mask)
+                                                else np.zeros(mcc_array.shape[0]))
                     else:
                         current_mcc[mcc_key] = [0.0] * len(self.sync.all_energies)
             
@@ -2905,7 +2947,9 @@ class SummaryDashboard:
                     i0_source = "None (Raw Only)"
             
             # Prepare Normalized Data
-            i0_safe = np.where(i0_values <= 0, 1.0, i0_values)
+            i0_safe = np.where(np.isfinite(i0_values) & (i0_values > 0), i0_values, np.nan)
+            if np.any(~np.isfinite(i0_safe)):
+                console_log("  [Warning] Invalid or missing I0 values are exported as NaN, not normalized data.")
             ipfy_active = getattr(self.sync, 'ipfy_mode', False)
             
             raw_summary = {det: current_summary[det] for det in self.ctx['detector_names']}
@@ -2916,7 +2960,8 @@ class SummaryDashboard:
                 norm_raw = raw_summary[det] / i0_safe
                 if ipfy_active:
                     inv_norm = -norm_raw
-                    offset = float(np.abs(np.min(inv_norm)) + 500)
+                    finite = inv_norm[np.isfinite(inv_norm)]
+                    offset = float(np.abs(np.min(finite)) + 500) if finite.size else 0.0
                     normalized_summary[det] = inv_norm + offset
                     ipfy_offsets[det] = offset
                 else:
@@ -2928,13 +2973,13 @@ class SummaryDashboard:
             excluded_dets = [d for d in self.ctx['detector_names'] if d not in selected_dets]
 
             if self.ctx['detector_names'] and normalized_summary:
-                norm_avg = np.nanmean([normalized_summary[det] for det in self.ctx['detector_names']], axis=0)
+                norm_avg = _present_mean(np.asarray([normalized_summary[det] for det in self.ctx['detector_names']]), axis=0)
                 norm_sel_list = [normalized_summary[det] for det in selected_dets if det in normalized_summary]
-                norm_avg_sel = np.nanmean(norm_sel_list, axis=0) if norm_sel_list else norm_avg
+                norm_avg_sel = _present_mean(np.asarray(norm_sel_list), axis=0) if norm_sel_list else norm_avg
 
-                raw_avg = np.nanmean([current_summary[det] for det in self.ctx['detector_names']], axis=0)
+                raw_avg = _present_mean(np.asarray([current_summary[det] for det in self.ctx['detector_names']]), axis=0)
                 raw_sel_list = [current_summary[det] for det in selected_dets if det in current_summary]
-                raw_avg_sel = np.nanmean(raw_sel_list, axis=0) if raw_sel_list else raw_avg
+                raw_avg_sel = _present_mean(np.asarray(raw_sel_list), axis=0) if raw_sel_list else raw_avg
             else:
                 norm_avg = np.zeros(len(self.sync.all_energies))
                 norm_avg_sel = np.zeros(len(self.sync.all_energies))
@@ -3179,10 +3224,10 @@ class SummaryDashboard:
                                 row_data.append(f"{ext_i0_vals[i]:.6f}")
                         for ch in self.ctx['mcc_channels']: row_data.append(f"{normalized_mcc[f'mcc{ch}'][i]:.6f}")
                         if is_ext_i0:
-                            row_data.append("1.000000")
+                            row_data.append("1.000000" if np.isfinite(i0_safe[i]) else "nan")
                     elif is_ext_i0:
                         row_data.append(f"{ext_i0_vals[i]:.6f}")
-                        row_data.append("1.000000")
+                        row_data.append("1.000000" if np.isfinite(i0_safe[i]) else "nan")
                     rows.append(",".join(row_data))
                 console_log(f"  Writing {len(rows)} rows to CSV...")
                 save_csv_idl(save_path, rows)
@@ -3576,10 +3621,46 @@ class SummaryDashboard:
         finally:
             plt.ion()
 
-    def save_pymca_stack_call(self, event):
-        """Callback for saving ROI-summed PyMca stack (3D)."""
-        console_log("\n[BUTTON CLICK] 'Save Normalized XANES Spectra for PCA/CA' clicked!")
+    def save_pymca_stack_call(self, event=None, normalize=None):
+        """Choose raw or normalized ROI-summed XANES, then export the PCA/CA stack."""
+        console_log("\n[BUTTON CLICK] 'Save XANES Spectra for PCA/CA' clicked!")
         try:
+            if normalize is None:
+                if HAS_GUI and tk is not None and messagebox is not None:
+                    normalize = messagebox.askyesnocancel(
+                        "PCA/CA Export Data",
+                        "Choose the data to export:\n\nYes: I0-normalized XANES (I / I0)\n"
+                        "No: Raw XANES (I, without I0 division)\nCancel: Do not export\n\n"
+                        "This does not change the dashboard's normalization.",
+                        parent=get_tk_root(), default='yes',
+                    )
+                    if normalize is None:
+                        if self.sync.status_widget:
+                            self.sync.status_widget.value = "PCA/CA export cancelled. No file saved."
+                        return
+                else:
+                    choice = widgets.Dropdown(
+                        description="Data:", options=[("I0-normalized (I / I0)", True), ("Raw (I)", False)],
+                        value=True, layout=widgets.Layout(width="350px"),
+                    )
+                    save_button = widgets.Button(description="Save PCA/CA", button_style="success")
+                    cancel_button = widgets.Button(description="Cancel")
+                    save_button.on_click(lambda button: self.save_pymca_stack_call(normalize=choice.value))
+
+                    def cancel_export(button):
+                        self.pca_export_panel.children = ()
+                        if self.sync.status_widget:
+                            self.sync.status_widget.value = "PCA/CA export cancelled. No file saved."
+
+                    cancel_button.on_click(cancel_export)
+                    self.pca_export_panel.children = (widgets.VBox([
+                        widgets.HTML("<b>PCA/CA export</b><br>Choose raw or I0-normalized XANES. Dashboard normalization is unchanged."),
+                        choice, widgets.HBox([save_button, cancel_button]),
+                    ], layout=widgets.Layout(border="1px solid #ccc", padding="10px")),)
+                    if self.sync.status_widget:
+                        self.sync.status_widget.value = "Choose the PCA/CA export data below."
+                    return
+
             from save_pymca_stack_h5 import save_pymca_stack_h5
             # Use current state
             roi_ch = self.ctx.get('channel_roi', (0, 255))
@@ -3592,15 +3673,18 @@ class SummaryDashboard:
             # Note: save_pymca_stack_h5 will handle the file dialog
             self.ctx['path_pack']['ipfy_mode'] = ipfy
             self.ctx['path_pack']['use_sdd_calib'] = getattr(self.sync, 'use_sdd_calib', False)
-            self.ctx['path_pack']['energy_roi'] = getattr(self.sync, 'energy_roi', (1470.0, 1500.0))
+            self.ctx['path_pack']['energy_roi'] = getattr(self.sync, 'energy_roi', None) if self.ctx['path_pack']['use_sdd_calib'] else None
             self.ctx['path_pack']['sdd_calib_data'] = getattr(self.sync, 'sdd_calib_data', {})
             self.ctx['path_pack']['auto_element_roi_info'] = getattr(self.sync, 'auto_element_roi_info', None) or self.ctx.get('path_pack', {}).get('auto_element_roi_info', None)
             console_log("  Calling save_pymca_stack_h5...")
-            save_path = save_pymca_stack_h5(self.ctx['path_pack'], channel_roi=roi_ch, map_roi=roi_map)
+            save_path = save_pymca_stack_h5(self.ctx['path_pack'], channel_roi=roi_ch, map_roi=roi_map, normalize=normalize)
             console_log(f"  save_pymca_stack_h5 returned: {save_path}")
             
             # Automatically update the Jupyter global namespace
             if save_path:
+                self.pca_export_panel.children = ()
+                if self.sync.status_widget:
+                    self.sync.status_widget.value = f"PCA/CA {'normalized' if normalize else 'raw'} stack saved: {os.path.abspath(save_path)}"
                 try:
                     from IPython import get_ipython
                     ip = get_ipython()
@@ -3609,9 +3693,13 @@ class SummaryDashboard:
                         console_log(f"  [AUTO] Variable 'saved_pymca_stack' updated in notebook.")
                 except Exception as e:
                     console_log(f"  [WARNING] Failed to update Jupyter namespace: {e}")
+            elif self.sync.status_widget:
+                self.sync.status_widget.value = "PCA/CA export did not save a file. Check the console/notebook output for details."
             console_log("  Save PyMca stack call complete!")
         except Exception as e:
             console_log(f"[ERROR] Exception in save_pymca_stack_call: {e}")
+            if self.sync.status_widget:
+                self.sync.status_widget.value = f"PCA/CA export failed: {e}"
             import traceback
             traceback.print_exc(file=sys.stderr)
             try:
@@ -3811,7 +3899,8 @@ class SummaryDashboard:
             else:
                 i0_init = np.array(self.ctx['mcc_data'].get('mcc1', np.ones(len(self.ctx['calibrated_energies']))))
             
-            i0_init = np.where(i0_init == 0, 1.0, i0_init)
+            i0_init = np.abs(np.asarray(i0_init, dtype=float))
+            i0_init = np.where(np.isfinite(i0_init) & (i0_init > 0), i0_init, np.nan)
             
             norm_avg_init = []
             for det in self.ctx['detector_names']:
@@ -3821,8 +3910,7 @@ class SummaryDashboard:
                 self.det_lines_norm[det] = l
                 norm_avg_init.append(norm_data)
             if norm_avg_init:
-                avg_norm_init_plot = np.nanmean(norm_avg_init, axis=0)
-                avg_norm_init_plot = np.nan_to_num(avg_norm_init_plot)
+                avg_norm_init_plot = _present_mean(np.asarray(norm_avg_init), axis=0)
             else:
                 avg_norm_init_plot = np.zeros(len(self.ctx['calibrated_energies']))
                 
@@ -3842,7 +3930,7 @@ class SummaryDashboard:
             self.ax_norm_ext = None
             if is_ext_i0:
                 self.ax_norm_ext = ax_norm_mcc.twinx()
-                l_ext_norm, = self.ax_norm_ext.plot(self.ctx['calibrated_energies'], np.ones(len(self.ctx['calibrated_energies'])), 'b.-', lw=1.5, label="Normalized External I0 (=1.0)")
+                l_ext_norm, = self.ax_norm_ext.plot(self.ctx['calibrated_energies'], np.where(np.isfinite(i0_init), 1.0, np.nan), 'b.-', lw=1.5, label="Normalized External I0 (=1.0)")
                 self.ext_i0_line_norm = l_ext_norm
                 self.ax_norm_ext.set_ylabel("Normalized External I0", color='b', fontsize=8.5)
                 self.ax_norm_ext.tick_params(axis='y', labelcolor='b', labelsize=8)
@@ -3853,7 +3941,7 @@ class SummaryDashboard:
                 data = self.ctx.get('mcc_data', {}).get(key, [])
                 if len(data) > 0 and not np.all(np.array(data) == 0):
                     data = np.array(data)
-                    i0_safe = np.where(i0_init <= 0, 1.0, i0_init)
+                    i0_safe = i0_init
                     norm_mcc = data / i0_safe
                     m_fmt = 's-' if self.ctx.get('show_markers', True) else '-'
                     base_label = MCC_NAMES.get(ch, f'mcc{ch}')
@@ -4016,7 +4104,7 @@ class SummaryDashboard:
             self.btn_save_imgs.on_clicked(self.request_image_export); self.btn_save_imgs.label.set_fontsize(7)
 
             ax_save_pm3d = self.fig.add_axes([0.46, btn_y, 0.14, btn_h])
-            self.btn_save_pm3d = Button(ax_save_pm3d, 'Save Normalized XANES\nSpectra for PCA/CA', color='yellow', hovercolor='khaki')
+            self.btn_save_pm3d = Button(ax_save_pm3d, 'Save XANES\nSpectra for PCA/CA', color='yellow', hovercolor='khaki')
             self.btn_save_pm3d.on_clicked(self.save_pymca_stack_call); self.btn_save_pm3d.label.set_fontsize(7)
 
             ax_save_pm4d = self.fig.add_axes([0.61, btn_y, 0.24, btn_h])
@@ -4339,8 +4427,9 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
                 ax = fig.subplots()
                 ax.set_xlabel("Energy (eV)")
             ax.plot(current_x, current_y, color="gray", linestyle="--", label="Original I0")
-            ax.plot(current_x + (shift_value.value if shifted else 0.0), y_proc,
-                    color="blue", label="Modified I0")
+            if descriptions:
+                ax.plot(current_x + (shift_value.value if shifted else 0.0), y_proc,
+                        color="blue", label="Modified I0")
             ax.set_ylabel(current_label)
             ax.set_title("I0 preview" + (": " + ", ".join(descriptions) if descriptions else ""))
             ax.grid(True, linestyle="--", alpha=0.4)
@@ -4356,7 +4445,8 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
             )
             if include_settings:
                 state["result"] += (settings,)
-            status.value = "Preview updated. Apply to use the modified I0; Cancel uses the original."
+            status.value = ("Preview updated. Apply to use the modified I0; Cancel uses the original."
+                            if descriptions else "No modifications selected. Apply or Cancel uses the original I0.")
             apply_button.disabled = False
         except (ValueError, TypeError, ArithmeticError) as error:
             status.value = f"<b style='color:red;'>{escape(str(error))}</b>"
@@ -4827,18 +4917,11 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         detector_names = sorted(path_pack['sdd_files'].keys())
         calibrated_energies = all_energies + energy_shift
         
-        # 2.5 Determine actual data point count and ensure coordinate lengths match
-        # Check first available detector/energy to find the real number of scanned points
+        # 2.5 Ensure coordinate lengths match; individual files may be shorter.
         actual_num_s = min(x_coords_raw.size, y_coords_raw.size)
-        try:
-            first_det = detector_names[0]
-            first_en = all_energies[0]
-            first_path = path_pack['sdd_files'][first_det].get(first_en)
-            if first_path and os.path.exists(first_path):
-                # 256 channels * 4 bytes per channel (uint32)
-                actual_num_s = min(os.path.getsize(first_path) // 1024, actual_num_s)
-        except Exception:
-            pass
+        if x_coords_raw.size != y_coords_raw.size:
+            print(f"  [Warning] Coordinate arrays have different lengths "
+                  f"({x_coords_raw.size} X, {y_coords_raw.size} Y); using {actual_num_s} coordinate pairs.")
 
         x_coords = x_coords_raw[:actual_num_s]
         y_coords = y_coords_raw[:actual_num_s]
@@ -4935,12 +5018,13 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                 mcc_to_map = []
 
         summary_data = {det: [] for det in detector_names}
-        avg_maps = {det: None for det in detector_names} 
-        stack_maps = {det: np.full((len(all_energies), x_coords.size), 0.0, dtype=np.float32) for det in detector_names}
+        avg_maps = {det: None for det in detector_names}
+        avg_map_counts = {}
+        stack_maps = {det: np.full((len(all_energies), x_coords.size), np.nan, dtype=np.float32) for det in detector_names}
 
         # mcc_channels are for the spectrum; mcc_to_map are for spatial images
         all_mccs = sorted(list(set((mcc_channels or []) + (mcc_to_map or []) + ([1] if path_pack.get('mcc_files') else []))))
-        mcc_maps = {f'mcc{ch}': np.full((len(all_energies), x_coords.size), 0.0, dtype=np.float32) for ch in all_mccs}
+        mcc_maps = {f'mcc{ch}': np.full((len(all_energies), x_coords.size), np.nan, dtype=np.float32) for ch in all_mccs}
         mcc_data = {f'mcc{ch}': [] for ch in all_mccs}
         
         # We also need average maps for MCCs that are mapped
@@ -4953,6 +5037,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             for det_name in detector_names:
                 p = path_pack['sdd_files'][det_name].get(energy)
                 if not p or not os.path.exists(p):
+                    print(f"  [Warning] Missing {det_name} data at {energy} eV.")
                     summary_data[det_name].append(np.nan); continue
                 try:
                     d1d = np.fromfile(p, dtype=np.uint32)
@@ -4965,16 +5050,19 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                     else:
                         ch_slice_d = slice(channel_roi[0], channel_roi[1] + 1)
                     inten = np.sum(s2d[:, ch_slice_d], axis=1)
-                    if avg_maps[det_name] is None: avg_maps[det_name] = inten.copy()
-                    else: avg_maps[det_name] += inten
+                    if num_s != x_coords.size:
+                        print(f"  [Warning] {det_name} at {energy} eV has {num_s} of {x_coords.size} scan points; "
+                              "available rows are mapped in file order and missing positions are unverified.")
                     m = get_dynamic_mask(x_coords[:num_s], y_coords[:num_s], x_trim, y_trim, roi=map_roi)
-                    summary_data[det_name].append(np.sum(s2d[m, ch_slice_d]))
+                    summary_data[det_name].append(np.sum(s2d[m, ch_slice_d]) if np.any(m) else np.nan)
                     stack_maps[det_name][e_idx, :num_s] = inten
-                except: summary_data[det_name].append(np.nan)
+                except Exception as e:
+                    print(f"  [Error] Failed to load {det_name} at {energy} eV: {e}")
+                    summary_data[det_name].append(np.nan)
             
             if all_mccs:
                 mf = path_pack['mcc_files'].get(energy)
-                current_mcc_vals = {ch: 0.0 for ch in all_mccs}
+                current_mcc_vals = {ch: np.nan for ch in all_mccs}
                 if mf and os.path.exists(mf):
                     try:
                         # Robustly read CSV/TSV without skipping the header if it contains column names
@@ -4984,6 +5072,9 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                         df.columns = [str(c).replace('#', '').strip() for c in df.columns]
                         
                         num_pts = min(len(df), x_coords.size, y_coords.size)
+                        if len(df) != x_coords.size:
+                            print(f"  [Warning] MCC at {energy} eV has {len(df)} of {x_coords.size} scan points; "
+                                  "available rows are mapped in file order and missing positions are unverified.")
                         m_mcc = get_dynamic_mask(x_coords[:num_pts], y_coords[:num_pts], x_trim, y_trim, roi=map_roi)
                         
                         for ch in all_mccs:
@@ -5013,28 +5104,23 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                                 pts = min(len(col_data), x_coords.size)
                                 mcc_maps[f'mcc{ch}'][e_idx, :pts] = col_data[:pts]
                                 
-                                # Update average map for mapping
-                                if f'mcc{ch}' in avg_maps:
-                                    if avg_maps[f'mcc{ch}'] is None: avg_maps[f'mcc{ch}'] = col_data[:pts].copy()
-                                    else: avg_maps[f'mcc{ch}'] += col_data[:pts]
-
-                                if ch in all_mccs:
-                                    val = df[col].values[:num_pts][m_mcc].mean() if np.any(m_mcc) else 0.0
-                                    current_mcc_vals[ch] = 0.0 if np.isnan(val) else val
+                                selected = np.asarray(col_data[:num_pts][m_mcc], dtype=float)
+                                if np.any(np.isfinite(selected)):
+                                    current_mcc_vals[ch] = float(_present_mean(selected, axis=0))
                             else:
-                                if energy == all_energies[0]: # Only warn once
-                                    print(f"  [Warning] MCC channel {ch} not found in {os.path.basename(mf)}. Available: {list(df.columns)}")
+                                print(f"  [Warning] MCC channel {ch} not found in {mf}. Available: {list(df.columns)}")
                     except Exception as e:
                         print(f"  [Error] Failed to load MCC file {mf}: {e}")
+                else:
+                    print(f"  [Warning] Missing MCC data at {energy} eV.")
                 
                 # Commit values once per energy step to prevent double-appends or mismatches
                 for ch in all_mccs:
-                    mcc_data[f'mcc{ch}'].append(current_mcc_vals.get(ch, 0.0))
+                    mcc_data[f'mcc{ch}'].append(current_mcc_vals[ch])
 
-        # Ensure all avg_maps entries are non-None arrays
-        for k in list(avg_maps.keys()):
-            if avg_maps[k] is None:
-                avg_maps[k] = np.zeros(x_coords.size, dtype=np.float32)
+        for name in avg_maps:
+            maps = mcc_maps[name] if name.startswith('mcc') else stack_maps[name]
+            avg_maps[name], avg_map_counts[name] = _present_sum_and_count(maps, axis=0)
 
         has_valid_summary = False
         if detector_names:
@@ -5045,11 +5131,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                     break
 
         if has_valid_summary:
-            import warnings
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", category=RuntimeWarning)
-                avg_dependence = np.nanmean([summary_data[det] for det in detector_names], axis=0)
-                avg_dependence = np.nan_to_num(avg_dependence)
+            avg_dependence = _present_mean(np.asarray([summary_data[det] for det in detector_names]), axis=0)
         else:
             avg_dependence = np.zeros(len(all_energies))
 
@@ -5261,7 +5343,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                                 else:
                                     mcc_maps['mcc1'] = (mcc_maps['mcc1'] + const_offset_val).astype(mcc_maps['mcc1'].dtype)
                                 if 'mcc1' in avg_maps and avg_maps['mcc1'] is not None:
-                                    avg_maps['mcc1'] = np.nansum(mcc_maps['mcc1'], axis=0).astype(np.float32)
+                                    avg_maps['mcc1'], avg_map_counts['mcc1'] = _present_sum_and_count(mcc_maps['mcc1'], axis=0)
                             if 'mcc_maps' not in path_pack or not isinstance(path_pack['mcc_maps'], dict):
                                 path_pack['mcc_maps'] = mcc_maps.copy()
                             else:
@@ -5322,7 +5404,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                                     else:
                                         mcc_maps['mcc1'] = (mcc_maps['mcc1'] + const_offset_val).astype(mcc_maps['mcc1'].dtype)
                                     if 'mcc1' in avg_maps and avg_maps['mcc1'] is not None:
-                                        avg_maps['mcc1'] = np.nansum(mcc_maps['mcc1'], axis=0).astype(np.float32)
+                                        avg_maps['mcc1'], avg_map_counts['mcc1'] = _present_sum_and_count(mcc_maps['mcc1'], axis=0)
                                 if 'mcc_maps' not in path_pack or not isinstance(path_pack['mcc_maps'], dict):
                                     path_pack['mcc_maps'] = mcc_maps.copy()
                                 else:
@@ -5352,6 +5434,8 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                 traceback.print_exc()
 
         # Save selection to path_pack for downstream modules (e.g. save_pymca_stack_h5, PCA, clustering)
+        if ext_i0_values is not None and np.any(~np.isfinite(ext_i0_values) | (ext_i0_values == 0)):
+            print("  [Warning] I0 contains missing or zero values; normalized results at those energies will be NaN.")
         path_pack['ext_i0_values'] = ext_i0_values
         path_pack['i0_source'] = i0_source
         path_pack['channel_roi'] = channel_roi
@@ -5374,7 +5458,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             'x_trim': x_trim, 'y_trim': y_trim, 'save_dir': save_dir,
             'scan_name': scan_name, 'sample_name': sample_name, 'project_name': path_pack.get('project', 'N/A'),
             'channel_roi': channel_roi, 'xrf_roi': xrf_roi, 'detector_names': detector_names,
-            'avg_maps': avg_maps, 'stack_maps': stack_maps, 'roll_shift': roll_shift,
+            'avg_maps': avg_maps, 'avg_map_counts': avg_map_counts, 'stack_maps': stack_maps, 'roll_shift': roll_shift,
             'calibrated_energies': calibrated_energies, 'summary_data': summary_data,
             'avg_dependence': avg_dependence, 'mcc_channels': mcc_channels, 
             'mcc_data': mcc_data, 'mcc_maps': mcc_maps, 'show_markers': show_markers,
@@ -5409,7 +5493,6 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             sync.summary_dash = summary
         except Exception as e_sum:
             print(f"  [ERROR] Failed to plot SummaryDashboard: {e_sum}", flush=True)
-            import traceback
             traceback.print_exc()
         
         if save_images:
@@ -5439,7 +5522,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         btn_save_xrd = widgets.Button(description="💾 Save XRF (CSV)", button_style='info', tooltip='Export active ROI Consolidated XRF/XRD spectra CSV')
         btn_save_imgs = widgets.Button(description="🖼️ Save All Images", button_style='primary', tooltip='Export all detector energy maps, average maps (PNG/TIFF), and standalone histograms')
         btn_save_pm4d = widgets.Button(description="📦 Save 4D XRF (PyMca)", button_style='', tooltip='Save 4D HDF5 stack for elemental analysis in PyMca')
-        btn_save_pm3d = widgets.Button(description="📊 Save 3D XANES (PCA)", button_style='', tooltip='Save 3D HDF5 stack for PCA/CA in PyMca')
+        btn_save_pm3d = widgets.Button(description="📊 Save 3D XANES (PCA)", button_style='', tooltip='Choose raw or I0-normalized XANES for the PCA/CA HDF5 export')
 
         def _on_save_xanes(b):
             if sync.summary_dash:
@@ -5469,6 +5552,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         single_map_notebook = notebook and len(all_energies) == 1
         top_controls = [sync.status_widget, btn_refresh]
         export_buttons = [btn_save_xrd, btn_save_imgs, btn_save_pm4d]
+        export_panels = [summary.image_export_panel]
         if single_map_notebook:
             roi_button = widgets.Button(description='Switch to Polygon' if sync.mode == 'rect' else 'Switch to Rectangle')
             color_button = widgets.Button(description='Switch to Gray' if sync.use_color else 'Switch to Color')
@@ -5487,13 +5571,14 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         else:
             top_controls.append(ipfy_chk)
             export_buttons = [btn_save_xanes, *export_buttons, btn_save_pm3d]
+            export_panels.append(summary.pca_export_panel)
 
         top_controls_row = widgets.HBox(top_controls, layout=widgets.Layout(align_items='center', flex_flow='row wrap'))
         save_controls_row = widgets.HBox(
             [widgets.HTML("<b style='margin-right: 6px; color: #222;'>Export:</b>"), *export_buttons],
             layout=widgets.Layout(margin='6px 0 4px 0', align_items='center', flex_flow='row wrap'),
         )
-        controls = widgets.VBox([top_controls_row, save_controls_row, summary.image_export_panel])
+        controls = widgets.VBox([top_controls_row, save_controls_row, *export_panels])
 
         # 9. Decoupled & Synced Energy Sliders
         all_energy_sliders = []
@@ -5556,6 +5641,20 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             sync.broadcast_contrast(change['new'])
         
         contrast_slider.observe(on_contrast_change, names='value')
+
+        has_scatter_maps = any(d.scatter_size_updaters for d in sync.dashboards)
+        point_size_slider = widgets.FloatSlider(
+            value=sync.point_size_scale, min=0.25, max=2.0, step=0.05,
+            description='Point Size:', continuous_update=False,
+            disabled=not has_scatter_maps,
+            tooltip='Square marker side length relative to automatic sizing; larger points may overlap.',
+            layout=widgets.Layout(width='350px'), style={'description_width': 'initial'},
+        )
+        point_size_slider.observe(lambda change: sync.broadcast_point_size(change['new']), names='value')
+        point_size_hbox = widgets.HBox([
+            point_size_slider,
+            widgets.HTML("1.0 = automatic size; applies to scatter maps and saved images."),
+        ], layout=widgets.Layout(align_items='center', flex_flow='row wrap'))
 
         # 11. Log Scale Checkboxes
         log_toggle = widgets.Checkbox(value=False, description='Use Log Scale (Images)', indent=False)
@@ -5653,6 +5752,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         energy_controls = widgets.VBox([
             top_energy_bar,
             contrast_hbox,
+            point_size_hbox,
             calib_hbox,
             roi_hbox,
             deconv_hbox,

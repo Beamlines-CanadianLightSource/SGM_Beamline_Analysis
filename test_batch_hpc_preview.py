@@ -132,6 +132,75 @@ class BatchHPCPreviewTests(unittest.TestCase):
                     and batch.plt.figure(n)._suptitle.get_text().startswith("Batch NORMALIZED"))
         np.testing.assert_allclose(norm.axes[0].lines[0].get_ydata(), 10 / np.array([10., 15., 25.]))
 
+    def test_energy_shift_preserves_spectrum_points_and_internal_i0(self):
+        pack = self.packs[0]
+        for index, energy in enumerate(pack["energies"]):
+            spectra = np.zeros((2, 256), dtype=np.uint32)
+            spectra[:, 20] = index + 1
+            path = self.root / "0" / f"spectrum{index}.dat"
+            spectra.tofile(path)
+            pack["sdd_files"]["sdd1"][energy] = str(path)
+
+        config = {
+            "use_calibration": False, "calib_data": {}, "use_internal": True,
+            "external_xy": (None, None), "i0_source_label": "internal",
+            "apply_waterfall": False, "i0_settings": None,
+        }
+        with (
+            patch("IPython.get_ipython", return_value=None),
+            patch.object(batch.plt, "show"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            for shift in (0., 1., -0.5, 0.1):
+                with self.subTest(shift=shift):
+                    batch.plt.close("all")
+                    batch._plot_sgm_bsky_data_batch(
+                        [pack], channel_roi=(20, 20), energy_shift=shift, hpc_config=config
+                    )
+                    figures = [batch.plt.figure(n) for n in batch.plt.get_fignums()]
+                    raw = next(f for f in figures if f._suptitle
+                               and f._suptitle.get_text().startswith("Batch RAW"))
+                    norm = next(f for f in figures if f._suptitle
+                                and f._suptitle.get_text().startswith("Batch NORMALIZED"))
+                    for figure in (raw, norm):
+                        for axis in (figure.axes[0], figure.axes[4], figure.axes[5]):
+                            np.testing.assert_allclose(axis.lines[0].get_xdata(), np.array([100., 101., 102.]) + shift)
+                    np.testing.assert_allclose(raw.axes[0].lines[0].get_ydata(), [2., 4., 6.])
+                    np.testing.assert_allclose(raw.axes[4].lines[0].get_ydata(), [2., 3., 4.])
+                    np.testing.assert_allclose(raw.axes[5].lines[0].get_ydata(), [12., 12., 12.])
+                    np.testing.assert_allclose(norm.axes[0].lines[0].get_ydata(), [1., 4. / 3., 1.5])
+                    np.testing.assert_allclose(norm.axes[5].lines[0].get_ydata(), [6., 4., 3.])
+
+    def test_energy_shift_export_matches_external_normalization(self):
+        config = {
+            "use_calibration": True, "calib_data": self.calibration, "use_internal": False,
+            "external_xy": (np.array([100., 101., 102., 103., 104.]),
+                            np.array([10., 20., 30., 40., 50.])),
+            "i0_source_label": "external", "apply_waterfall": False, "i0_settings": None,
+        }
+        with (
+            patch("IPython.get_ipython", return_value=None),
+            patch.object(batch.plt, "show"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            batch._plot_sgm_bsky_data_batch(
+                [self.packs[0]], channel_roi=(20, 20), energy_shift=1.5, hpc_config=config
+            )
+            norm = next(batch.plt.figure(n) for n in batch.plt.get_fignums()
+                        if batch.plt.figure(n)._suptitle
+                        and batch.plt.figure(n)._suptitle.get_text().startswith("Batch NORMALIZED"))
+            np.testing.assert_allclose(norm.axes[0].lines[0].get_ydata(), 10. / np.array([25., 35., 45.]))
+            norm._btn_save_csv._observers.process("clicked", None)
+        csv_path = next((self.root / "0").glob("*summary.csv"))
+        csv = np.loadtxt(csv_path, delimiter=",", comments="#", encoding="utf-8-sig")
+        np.testing.assert_allclose(csv[:, 0], [101.5, 102.5, 103.5])
+        np.testing.assert_allclose(csv[:, 1], [100., 101., 102.])
+        np.testing.assert_allclose(csv[:, 2], [10., 10., 10.])
+        np.testing.assert_allclose(csv[:, 7], 10. / np.array([25., 35., 45.]), atol=1e-6)
+        np.testing.assert_allclose(csv[:, 13], [25., 35., 45.])
+
     def test_notebook_setup_bypasses_desktop_dialogs(self):
         with (
             patch("IPython.get_ipython", return_value=SimpleNamespace(kernel=object())),
@@ -175,7 +244,9 @@ class BatchHPCPreviewTests(unittest.TestCase):
             patch.object(batch, "show_custom_dialog", return_value="ok"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            batch._plot_sgm_bsky_data_batch(self.packs, channel_roi=(20, 20), hpc_config=config)
+            batch._plot_sgm_bsky_data_batch(
+                self.packs, channel_roi=(20, 20), energy_shift=0.1, hpc_config=config
+            )
             norm = next(batch.plt.figure(n) for n in batch.plt.get_fignums()
                         if batch.plt.figure(n)._suptitle
                         and batch.plt.figure(n)._suptitle.get_text().startswith("Batch NORMALIZED"))
@@ -202,6 +273,10 @@ class BatchHPCPreviewTests(unittest.TestCase):
         text = csvs[0].read_text(encoding="utf-8-sig")
         self.assertIn("Modified_Au_Mesh_I0 (used for normalization)", text)
         self.assertIn("+ Constant", text)
+        csv = np.loadtxt(csvs[0], delimiter=",", comments="#", encoding="utf-8-sig")
+        np.testing.assert_allclose(csv[:, 0], [100.1, 101.1, 102.1])
+        np.testing.assert_allclose(csv[:, 1], [100., 101., 102.])
+        np.testing.assert_allclose(csv[:, 13], [4., 5., 6.])
 
     def test_hpc_exports_to_matching_preprocessed_folders_without_overwrite(self):
         for index, pack in enumerate(self.packs):
