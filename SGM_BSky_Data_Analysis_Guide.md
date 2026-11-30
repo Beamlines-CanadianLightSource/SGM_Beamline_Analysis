@@ -39,6 +39,7 @@ As you progress through the notebook, various file dialogs and interactive GUIs 
 
 ### 1. `analyze_sgm_bsky_data.py` (Data Loading & Output Routing)
 **Purpose:** Reads raw HDF5 beamline files, parses motor positions (X/Y coordinates), extracts energy vectors, reads SDD spectra and MCC scaler channels, and structures everything into a standard `path_pack` dictionary.
+- **Initial amplifier settings:** The scan summary and `sgm_data['initial_amplifier_settings']` include `TEY`, `I0`, and `PD`, each with `setting` and `sensitivity` from the HDF5 `initial_amplifier_settings` group. Missing fields are shown as `N/A`; these are initial settings and do not establish whether settings changed during acquisition. For example, `sgm_data['initial_amplifier_settings']['TEY']['sensitivity']` gives the recorded TEY sensitivity.
 - **Automatic Loki Server Output Redirection (Raw $\to$ Preprocessed):**
   - If data is loaded from a read-only beamline directory containing `\raw\` (e.g. `V:\projects\<project>\raw\<date>\<scan>\...`), all saved outputs (XANES CSVs, XRD CSVs, exported images, and PyMca stacks) are automatically redirected to `V:\projects\<project>\preprocessed\<date>\<scan>\`.
   - Folders are created on-demand when saving (Option A), preventing empty ghost folders on the server.

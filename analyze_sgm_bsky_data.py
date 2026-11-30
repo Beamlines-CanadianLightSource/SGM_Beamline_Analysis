@@ -462,6 +462,10 @@ def analyze_sgm_bsky_data(file_path=None, verbose=True):
         "exit_slit_gap": "N/A",
         "xps_z": "N/A",
         "time_per_map": "N/A",
+        "initial_amplifier_settings": {
+            channel: {"setting": "N/A", "sensitivity": "N/A"}
+            for channel in ("TEY", "I0", "PD")
+        },
         "mcc_files": {},
         "mcc_data": {},
         "mcc_channel_names": [],
@@ -537,6 +541,20 @@ def analyze_sgm_bsky_data(file_path=None, verbose=True):
         stack_dir = os.path.dirname(file_path)
         data_pack['h5_dir'] = stack_dir
         data_pack['save_dir'] = resolve_preprocessed_save_dir(stack_dir)
+
+        amplifier_group = f.get('initial_amplifier_settings')
+        if amplifier_group is not None:
+            for channel, settings in data_pack['initial_amplifier_settings'].items():
+                for field, attr_name in (
+                    ('setting', f'{channel} Amplifier'),
+                    ('sensitivity', f'{channel} Amplifier_sensitivity'),
+                ):
+                    value = amplifier_group.attrs.get(attr_name, 'N/A')
+                    if isinstance(value, np.generic):
+                        value = value.item()
+                    if isinstance(value, bytes):
+                        value = value.decode('utf-8')
+                    settings[field] = value
 
         # --- Robust Metadata Extraction ---
         for key in ['project', 'scan_type', 'grating', 'harmonic', 'strip', 'command', 
@@ -845,6 +863,9 @@ def analyze_sgm_bsky_data(file_path=None, verbose=True):
         t_per_img = data_pack.get('time_per_map') or data_pack.get('time_per_image')
         if t_per_img and str(t_per_img).strip() not in ('N/A', 'None', ''):
             print(f"Time Per Image:        {t_per_img}")
+        print("Initial Amplifier Settings:")
+        for channel, settings in data_pack['initial_amplifier_settings'].items():
+            print(f"  {channel}: {settings['setting']} ({settings['sensitivity']})")
         print(f"\nMCC Files Found:       {len(data_pack['mcc_files'])}")
         print("\nSDD Files Found:")
         for detector, sdd_dict in data_pack['sdd_files'].items():
