@@ -33,6 +33,8 @@ For datasets involving multi-quadrant stitching, refer to the example notebook: 
 
 As you progress through the notebook, various file dialogs and interactive GUIs will pop up. **Keep an eye on your taskbar**, as some pop-ups (especially the Matplotlib/Tkinter windows) might open behind your browser or IDE window.
 
+On a local macOS desktop, file browsing for data loading and calibration uses native Tkinter dialogs; `DISPLAY` and `WAYLAND_DISPLAY` are not required. The selected notebook Python environment must include working Tkinter support. After updating `alignment_utils.py`, restart the notebook kernel and rerun the import cell. Linux/HPC sessions without a display retain the headless path prompt.
+
 ---
 
 ## Core Modules & GUI Instructions

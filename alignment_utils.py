@@ -10,8 +10,8 @@ from scipy.interpolate import griddata
 try:
     import tkinter as tk
     from tkinter import messagebox, simpledialog, filedialog
-    # GUI is usable if on Windows (nt) or if an X11 / Wayland display is present on Linux/macOS
-    if os.name == 'nt':
+    # Native macOS Tk uses Aqua, not X11 / Wayland display variables.
+    if os.name == 'nt' or sys.platform == 'darwin':
         HAS_GUI = True
     else:
         HAS_GUI = bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
