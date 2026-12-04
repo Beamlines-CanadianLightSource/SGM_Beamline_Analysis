@@ -166,17 +166,10 @@ If `git status` shows local changes, preserve or reconcile them before pulling. 
 3. In the top-right corner of the notebook, make sure the kernel is set to **`Python (SGM Analysis)`**.
 
 ### Step 4: Browse and Load Your Beamline Scan
-In [`SGM_BSky_Data_Analysis.ipynb`](file:///c:/Users/dynesj/PycharmProjects/PythonProject/Gemini_CLI2/SGM_Beamline_Analysis/SGM_BSky_Data_Analysis.ipynb), run the interactive file browser cell:
-
-```python
-from analyze_sgm_bsky_data import analyze_sgm_bsky_data, browse_beamline_data
-
-# Launch the interactive Loki/GPFS file explorer:
-browse_beamline_data()
-```
+Run the initial imports cell, then the scan-loading cell in `SGM_BSky_Data_Analysis.ipynb` (or the stitched-scan loading cell in `SGM_BSky_Data_Analysis-4quad.ipynb`). On a headless HPC notebook, an inline file browser appears:
 * Project folders are automatically sorted naturally by cycle number (`prj43...`, `prj42...`, `prj41...`).
 * Select your project folder, select your `.h5` file, and click **Select File**.
-* The scan is immediately parsed into `sgm_data`.
+* Wait for **Successfully loaded** before running the next cell. The browser loads asynchronously and stores the scan in `sgm_data`.
 
 *(Alternative: You can also specify direct file paths with `sgm_data = analyze_sgm_bsky_data("/gpfs/Primary/beamlinedata/sgm/.../scan.h5")`).*
 

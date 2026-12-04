@@ -924,6 +924,7 @@ def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title=
     btn_open = widgets.Button(description="Open Selected Folder", button_style="info", layout=widgets.Layout(width="200px"))
     btn_load = widgets.Button(description=file_button_label, button_style="success", icon="folder-open", layout=widgets.Layout(width="200px"))
     status_msg = widgets.HTML(value=f"<i>Select a folder to navigate, or select a file to load</i>")
+    load_output = widgets.Output()
 
     def refresh_view():
         current = path_box.value.strip()
@@ -995,10 +996,16 @@ def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title=
                 on_load(full_path)
             else:
                 if chosen_file.lower().endswith('.h5'):
-                    res = analyze_sgm_bsky_data(full_path)
                     import __main__
+                    setattr(__main__, 'sgm_data', None)
+                    with load_output:
+                        load_output.clear_output(wait=True)
+                        res = analyze_sgm_bsky_data(full_path)
                     setattr(__main__, 'sgm_data', res)
-                    status_msg.value = f"<b style='color:green;'>✓ Successfully loaded:</b> {chosen_file} (stored in <code>sgm_data</code>)"
+                    if res:
+                        status_msg.value = f"<b style='color:green;'>✓ Successfully loaded:</b> {chosen_file} (stored in <code>sgm_data</code>)"
+                    else:
+                        status_msg.value = "<b style='color:red;'>Loading failed. See the output below and select another scan.</b>"
                 else:
                     status_msg.value = f"<b style='color:green;'>✓ Selected:</b> {chosen_file}"
         else:
@@ -1032,6 +1039,8 @@ def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title=
         btn_folder.on_click(on_folder_clicked)
         browser_children.append(btn_folder)
     browser_children.append(status_msg)
+    if on_load is None:
+        browser_children.append(load_output)
     ui = widgets.VBox(browser_children)
     refresh_view()
     if auto_display:
