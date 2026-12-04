@@ -48,8 +48,13 @@ class SDDCalibrationGUI:
         # 1. File Loading Row
         self.btn_load = widgets.Button(description="Load Standard Scan", button_style='info')
         self.btn_load.on_click(self.on_load_clicked)
-        self.btn_browse = widgets.Button(description="Browse Beamline Data", button_style='warning', icon='folder-open')
-        self.btn_browse.on_click(self.on_browse_clicked)
+        self.browser_mode = widgets.Dropdown(
+            options=[("Auto", "auto"), ("Desktop", "desktop"), ("Inline", "inline")],
+            value="auto", description="Browser:",
+            tooltip="Auto uses a desktop dialog when available, otherwise an inline browser on the kernel computer.",
+            layout=widgets.Layout(width='220px'),
+        )
+        self.browser_mode.observe(self.on_browser_mode_changed, names='value')
         self.txt_file = widgets.Label(value="No file loaded.")
         
         # 2. Global Detection Settings
@@ -106,7 +111,8 @@ class SDDCalibrationGUI:
         # Main Layout
         self.ui = widgets.VBox([
             widgets.HTML("<h2>XRF SDD Energy Calibration Tool</h2>"),
-            widgets.HBox([self.btn_load, self.btn_browse, self.txt_file]),
+            widgets.HBox([self.btn_load, self.browser_mode, self.txt_file],
+                         layout=widgets.Layout(flex_flow='row wrap')),
             self.browser_box,
             widgets.HTML("<hr><b>1. Detection Settings</b>"),
             settings_box,
@@ -132,8 +138,11 @@ class SDDCalibrationGUI:
             self.plot_spectra()
             self.rebuild_detector_widgets()
 
+    def on_browser_mode_changed(self, change):
+        self.browser_box.children = []
+
     def on_browse_clicked(self, b):
-        """Toggle inline Loki/GPFS beamline explorer directly within the calibration tool."""
+        """Toggle the inline browser for files accessible to the notebook kernel."""
         if len(self.browser_box.children) > 0:
             self.browser_box.children = []
             return
@@ -142,20 +151,28 @@ class SDDCalibrationGUI:
             if loaded_item:
                 if isinstance(loaded_item, str):
                     self.status.value = f"<b>Loading:</b> {os.path.basename(loaded_item)} ..."
-                    self.data_pack = analyze_sgm_bsky_data(loaded_item)
+                    with self.out:
+                        loaded_data = analyze_sgm_bsky_data(loaded_item)
                 else:
-                    self.data_pack = loaded_item
+                    loaded_data = loaded_item
+                if not loaded_data:
+                    self.status.value = "<b>Status:</b> Loading failed. See the output below and select another scan."
+                    return
+                self.data_pack = loaded_data
                 self.browser_box.children = []
                 self._apply_loaded_data_pack()
 
         # Build inline browser
-        browser_ui = browse_beamline_data(on_load=on_scan_loaded, auto_display=False)
-        if browser_ui:
+        browser_ui = browse_beamline_data(
+            on_load=on_scan_loaded, auto_display=False, title="Select Standard Scan",
+        )
+        if browser_ui is not None:
             self.browser_box.children = [
-                widgets.HTML("<hr><b>Browse Beamline Scans:</b>"),
                 browser_ui,
-                widgets.HTML("<hr>")
             ]
+            self.status.value = "<b>Status:</b> Select a standard scan in the inline browser."
+        else:
+            self.status.value = "<b>Status:</b> Inline browser unavailable. See the notebook output."
 
     def _apply_loaded_data_pack(self):
         if not self.data_pack:
@@ -173,14 +190,24 @@ class SDDCalibrationGUI:
         self.status.value = "<b>Status:</b> Data loaded. Assign peaks for each detector."
 
     def on_load_clicked(self, b):
+        use_desktop = self.browser_mode.value == 'desktop' or (
+            self.browser_mode.value == 'auto' and HAS_GUI
+        )
+        if not use_desktop:
+            self.on_browse_clicked(b)
+            return
+        if not HAS_GUI:
+            self.status.value = "<b>Status:</b> Desktop browsing is unavailable. Choose Inline or enable desktop/Tkinter access."
+            return
+        self.browser_box.children = []
         with self.out:
             clear_output()
-            # If running headless, offer to open the browser inline if dialog would block
             print("Opening file browser...")
-            self.data_pack = analyze_sgm_bsky_data()
-            if not self.data_pack:
-                self.status.value = "<b>Status:</b> No file selected."
+            loaded_data = analyze_sgm_bsky_data()
+            if not loaded_data:
+                self.status.value = "<b>Status:</b> No scan loaded (cancelled or loading failed). See the output above."
                 return
+            self.data_pack = loaded_data
             self._apply_loaded_data_pack()
 
     def process_data(self):

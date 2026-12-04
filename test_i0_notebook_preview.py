@@ -327,6 +327,38 @@ class I0NotebookPreviewTests(unittest.TestCase):
             "mcc_data": {100.: np.array([[4.]]), 101.: np.array([[8.]])},
         }
 
+    def test_default_spatial_roi_covers_trimmed_scan_and_explicit_roi_is_retained(self):
+        x, y = np.meshgrid(np.linspace(0., 4., 9), np.linspace(10., 13., 7))
+        pack = {
+            "scan_name": "rectangular scan", "energies": [100.],
+            "x": x.ravel(), "y": y.ravel(), "sdd_files": {},
+            "x_trim": 0.5, "y_trim": 0.5,
+        }
+        cases = (
+            (None, [0.5, 3.5, 10.5, 12.5]),
+            ([1., 2., 11., 12.], [1., 2., 11., 12.]),
+        )
+        for requested, expected in cases:
+            with self.subTest(requested=requested), \
+                    patch.object(plotting.elem_roi_utils, "auto_detect_and_fit_stack_roi",
+                                 side_effect=KeyboardInterrupt) as fit:
+                work = plotting._plot_sgm_bsky_data(
+                    pack, auto_element_roi=True, map_roi=requested, notebook=True,
+                )
+                with self.assertRaises(KeyboardInterrupt):
+                    next(work)
+                self.assertEqual(fit.call_args.kwargs["map_roi"], expected)
+                mask = plotting.get_dynamic_mask(
+                    pack["x"], pack["y"], pack["x_trim"], pack["y_trim"], roi=expected,
+                )
+                if requested is None:
+                    trimmed = plotting.get_dynamic_mask(
+                        pack["x"], pack["y"], pack["x_trim"], pack["y_trim"],
+                    )
+                    np.testing.assert_array_equal(mask, trimmed)
+                else:
+                    self.assertLess(mask.sum(), 35)
+
     def test_apply_mounts_map_controls_and_preserves_stack_controls(self):
         from ipympl.backend_nbagg import Canvas
 
@@ -339,7 +371,7 @@ class I0NotebookPreviewTests(unittest.TestCase):
         self.addCleanup(plotting.plt.switch_backend, backend)
         plotting.plt.switch_backend("module://ipympl.backend_nbagg")
         self.addCleanup(plotting.plt.close, "all")
-        x, y = np.meshgrid(np.linspace(0, 0.2, 3), np.linspace(0, 0.2, 3))
+        x, y = np.meshgrid(np.linspace(0, 4., 3), np.linspace(10., 13., 3))
         with tempfile.TemporaryDirectory() as folder:
             spectra = Path(folder) / "sdd1.out"
             np.arange(9 * 256, dtype=np.uint32).tofile(spectra)
@@ -367,6 +399,26 @@ class I0NotebookPreviewTests(unittest.TestCase):
                     self.assertIsNotNone(find(ui, "Enable Deconv"))
                     self.assertIsNotNone(find(ui, "Hist Scope:"))
                     sync = plotting._GLOBAL_SYNC_OBJ
+                    self.assertEqual(sync.current_roi, [0., 4., 10., 13.])
+                    context = sync.summary_dash.ctx
+                    np.testing.assert_array_equal(
+                        context["summary_data"]["sdd1"],
+                        context["stack_maps"]["sdd1"].sum(axis=1),
+                    )
+                    export_controls = next(
+                        panel for panel in sync.dashboard_widget.children
+                        if image_export in list(widget_tree(panel))
+                    )
+                    expected_index = 1 if len(energies) == 1 else 2
+                    self.assertIs(sync.dashboard_widget.children[expected_index], export_controls)
+                    if len(energies) > 1:
+                        self.assertIn(
+                            sync.summary_dash.fig.canvas,
+                            list(widget_tree(sync.dashboard_widget.children[expected_index - 1])),
+                        )
+                    self.assertIn(find(ui, "Switch to Polygon"), export_controls.children[0].children)
+                    self.assertIn(find(ui, "Switch to Gray"), export_controls.children[0].children)
+                    self.assertEqual(image_export.button_style, "primary")
                     self.assertIn(sync.dashboards[0].fig.canvas, canvases)
                     with patch.object(sync.summary_dash, "request_image_export") as export:
                         image_export.click()
@@ -375,17 +427,37 @@ class I0NotebookPreviewTests(unittest.TestCase):
                     if len(energies) == 1:
                         self.assertNotIn(sync.summary_dash.fig.canvas, canvases)
                         self.assertFalse(any("Save XANES" in getattr(w, "description", "") for w in widgets))
-                        find(ui, "Switch to Polygon").click()
-                        self.assertEqual(sync.mode, "poly")
-                        find(ui, "Switch to Rectangle").click()
-                        self.assertEqual(sync.mode, "rect")
-                        find(ui, "Switch to Gray").click()
-                        self.assertFalse(sync.use_color)
-                        find(ui, "Switch to Color").click()
-                        self.assertTrue(sync.use_color)
                     else:
                         self.assertIn(sync.summary_dash.fig.canvas, canvases)
                         self.assertTrue(any("Save XANES" in getattr(w, "description", "") for w in widgets))
+
+                    find(ui, "Switch to Polygon").click()
+                    self.assertEqual(sync.mode, "poly")
+                    find(ui, "Switch to Rectangle").click()
+                    self.assertEqual(sync.mode, "rect")
+                    find(ui, "Switch to Gray").click()
+                    self.assertFalse(sync.use_color)
+                    find(ui, "Switch to Color").click()
+                    self.assertTrue(sync.use_color)
+                    self.assertIsNone(sync.summary_dash.btn_toggle)
+                    self.assertIsNone(sync.summary_dash.btn_theme)
+                    figure_exports = ("btn_save_xrd", "btn_save_imgs", "btn_save_pm4d")
+                    if len(energies) > 1:
+                        figure_exports += ("btn_save_xanes", "btn_save_pm3d")
+                    for name in figure_exports:
+                        self.assertIsNone(getattr(sync.summary_dash, name))
+                    self.assertFalse(any(
+                        text.get_text().startswith("Save ")
+                        for ax in sync.summary_dash.fig.axes for text in ax.texts
+                    ))
+                    desktop = plotting.SummaryDashboard(
+                        sync, dict(sync.summary_dash.ctx, notebook=False)
+                    )
+                    desktop.plot()
+                    for name in figure_exports:
+                        self.assertIsNotNone(getattr(desktop, name))
+                    self.assertIsNotNone(desktop.btn_toggle)
+                    self.assertIsNotNone(desktop.btn_theme)
 
     def test_scatter_point_size_updates_all_maps_and_survives_zoom(self):
         backend = plotting.plt.get_backend()

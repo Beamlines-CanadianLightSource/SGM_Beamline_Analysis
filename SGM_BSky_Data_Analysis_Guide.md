@@ -74,7 +74,7 @@ run_calibration()
 ```
 
 **Using the Interactive Calibration GUI:**
-1. **Load a Standard:** Start by loading a scan of a known material (e.g., AlPO4 for Al and P, or MgO for Mg and O).
+1. **Load a Standard:** Click the single **Load Standard Scan** button to load a known material (e.g., AlPO4 for Al and P, or MgO for Mg and O). **Browser: Auto** opens a native file chooser when the kernel has desktop GUI support, or an inline browser otherwise. Choose **Inline** to browse inside the notebook even on a laptop, or **Desktop** to request the native chooser (desktop/Tkinter access is required). Only one browser is shown at a time. The inline browser lists files accessible to the kernel; available beamline folders are preferred, with local folders as a fallback. It does not upload files from the laptop to HPC.
 2. **Adjust Sensitivity Sliders:**
    - **Threshold:** This is a height filter. A value of 0.1 means the tool will only label peaks that are at least 10% as tall as the strongest peak in the spectrum. Lower this to find weak signals (like Boron or Carbon).
    - **Distance:** This sets the minimum horizontal space (in channels) between peaks. Use this to prevent the tool from misidentifying noise or "bumps" on the side of a large peak as separate elements.
@@ -159,6 +159,7 @@ The dashboard is organized vertically to provide immediate access to global spec
    - Synchronized energy sliders are located both in the settings panel above the images (`Select Image Energy for Display:`) and at the very bottom of the dashboard (`Select Image Energy for Display (Bottom):`).
    - Moving either slider (or clicking on the summary plot) updates all detectors and maps in real time.
 2. **Spatial ROI Selection (Map to Spectrum):** 
+   - By default, the rectangle covers the entire scanned map after `x_trim` and `y_trim`; it does not detect the physical edge of the sample. Supply `map_roi=[x1, x2, y1, y2]` to start with a smaller selection instead. This initial ROI is also used for automatic element ROI fitting and the initial spectra.
    - Click and drag a rectangle on any map (left or middle panels) to select a spatial Region of Interest (ROI). 
    - Alternatively, click the "Switch to Polygon" button at the bottom to draw custom freehand shapes.
    - *Result:* As soon as you draw the ROI, the right-hand panel updates to show the emission spectrum of *only those pixels*. The Summary Dashboard at the bottom also updates to show the full XANES scan for that specific physical area.
@@ -172,7 +173,7 @@ The dashboard is organized vertically to provide immediate access to global spec
    - *Result:* High-resolution images are ready to be pasted directly into PowerPoint or other documents.
 
 6. **Exporting Processed Data:**
-   - The Summary Dashboard at the bottom contains several yellow action buttons for saving your results:
+   - In notebooks on Windows, macOS, and HPC, use the single coloured **Export** toolbar directly below the XANES summary figures, alongside **Switch to Polygon/Rectangle** and **Switch to Gray/Color**. For a single-energy map without XANES figures, this toolbar appears above the map controls. Duplicate buttons inside the summary figure are omitted. Outside notebooks, the figure retains its yellow buttons. Export formats, ROI selection, and desktop/headless destination handling are unchanged.
    - **Save XANES Spectra for PCA/CA:** (Formerly "Save Normalized XANES Spectra for PCA/CA" / "Save PyMca Stack"). This exports a compact **3D HDF5 stack** where the spectrum is reduced to a single intensity value (from your detector ROI) per pixel and incident energy, for **PCA and Clustering**.
      - Choose **I0-normalized (default)** to export `I / I0`, using the selected internal/external I0 and its accepted modifications, or **Raw** to export `I` before I0 division. This choice does not change the dashboard's displayed normalization.
      - **Desktop dialog:** Yes = normalized, No = raw, Cancel = no export. **HPC notebook:** Click `Save 3D XANES (PCA)`, choose `Data` in the panel below the controls, then click `Save PCA/CA` or `Cancel`.

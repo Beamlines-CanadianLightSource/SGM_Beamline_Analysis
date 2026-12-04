@@ -2646,14 +2646,16 @@ class SummaryDashboard:
 
     def toggle_theme(self, event):
         self.sync.broadcast_theme()
-        self.btn_theme.label.set_text("Switch to Gray" if self.sync.use_color else "Switch to Color")
+        if self.btn_theme is not None:
+            self.btn_theme.label.set_text("Switch to Gray" if self.sync.use_color else "Switch to Color")
         self.fig.canvas.draw_idle()
 
     def toggle_selection_mode(self, event):
         new_mode = 'poly' if self.sync.mode == 'rect' else 'rect'
         source_dash = self.sync.dashboards[0] if self.sync.dashboards else None
         self.sync.broadcast(source_dash, self.sync.current_poly if new_mode == 'poly' else self.sync.current_roi, mode=new_mode)
-        self.btn_toggle.label.set_text("Switch Polygon ROI Selection" if new_mode == 'rect' else "Switch Rectangle ROI Selection")
+        if self.btn_toggle is not None:
+            self.btn_toggle.label.set_text("Switch Polygon ROI Selection" if new_mode == 'rect' else "Switch Rectangle ROI Selection")
         self.fig.canvas.draw_idle()
 
     def update_plots(self, roi, poly, mode, autoscale_y=True):
@@ -4039,32 +4041,35 @@ class SummaryDashboard:
         if getattr(self.sync, 'selected_detectors', None) is None:
             self.sync.selected_detectors = list(available_dets)
 
+        def figure_button(rect, label, callback):
+            if self.ctx.get('notebook', False):
+                return None
+            button = Button(self.fig.add_axes(rect), label, color='yellow', hovercolor='khaki')
+            button.on_clicked(callback)
+            button.label.set_fontsize(7)
+            return button
+
         if is_single_energy:
             self.chk_sdd = None
             self.btn_save_xanes = None
             self.btn_save_pm3d = None
 
-            ax_save_xrd = self.fig.add_axes([0.02, btn_y, 0.11, btn_h])
-            self.btn_save_xrd = Button(ax_save_xrd, 'Save XRD\nSpectra', color='yellow', hovercolor='khaki')
-            self.btn_save_xrd.on_clicked(self.save_consolidated_xrd_spectrum); self.btn_save_xrd.label.set_fontsize(7)
+            self.btn_save_xrd = figure_button(
+                [0.02, btn_y, 0.11, btn_h], 'Save XRD\nSpectra', self.save_consolidated_xrd_spectrum)
 
-            ax_toggle = self.fig.add_axes([0.15, btn_y, 0.13, btn_h])
             label_toggle = "Switch to\nPolygon" if self.sync.mode == 'rect' else "Switch to\nRectangle"
-            self.btn_toggle = Button(ax_toggle, label_toggle, color='yellow', hovercolor='khaki')
-            self.btn_toggle.on_clicked(self.toggle_selection_mode); self.btn_toggle.label.set_fontsize(7)
+            self.btn_toggle = figure_button(
+                [0.15, btn_y, 0.13, btn_h], label_toggle, self.toggle_selection_mode)
 
-            ax_theme = self.fig.add_axes([0.30, btn_y, 0.11, btn_h])
             label_theme = "Switch to\nGray" if self.sync.use_color else "Switch to\nColor"
-            self.btn_theme = Button(ax_theme, label_theme, color='yellow', hovercolor='khaki')
-            self.btn_theme.on_clicked(self.toggle_theme); self.btn_theme.label.set_fontsize(7)
+            self.btn_theme = figure_button(
+                [0.30, btn_y, 0.11, btn_h], label_theme, self.toggle_theme)
 
-            ax_save_imgs = self.fig.add_axes([0.43, btn_y, 0.11, btn_h])
-            self.btn_save_imgs = Button(ax_save_imgs, 'Save All\nImages', color='yellow', hovercolor='khaki')
-            self.btn_save_imgs.on_clicked(self.request_image_export); self.btn_save_imgs.label.set_fontsize(7)
+            self.btn_save_imgs = figure_button(
+                [0.43, btn_y, 0.11, btn_h], 'Save All\nImages', self.request_image_export)
 
-            ax_save_pm4d = self.fig.add_axes([0.56, btn_y, 0.30, btn_h])
-            self.btn_save_pm4d = Button(ax_save_pm4d, 'Save XRF Spectra for Elemental\nAnalysis using PyMca', color='yellow', hovercolor='khaki')
-            self.btn_save_pm4d.on_clicked(self.save_pymca_4d_stack_call); self.btn_save_pm4d.label.set_fontsize(7)
+            self.btn_save_pm4d = figure_button(
+                [0.56, btn_y, 0.30, btn_h], 'Save XRF Spectra for Elemental\nAnalysis using PyMca', self.save_pymca_4d_stack_call)
         else:
             # SDD Detector Selector for Averaging
             init_states = [(d in self.sync.selected_detectors) for d in available_dets]
@@ -4081,35 +4086,28 @@ class SummaryDashboard:
 
             self.chk_sdd.on_clicked(on_sdd_check_toggle)
 
-            ax_save_xanes = self.fig.add_axes([0.02, btn_y, 0.06, btn_h])
-            self.btn_save_xanes = Button(ax_save_xanes, 'Save XANES\nSpectra', color='yellow', hovercolor='khaki')
-            self.btn_save_xanes.on_clicked(self.save_summary_csv); self.btn_save_xanes.label.set_fontsize(7)
+            self.btn_save_xanes = figure_button(
+                [0.02, btn_y, 0.06, btn_h], 'Save XANES\nSpectra', self.save_summary_csv)
 
-            ax_save_xrd = self.fig.add_axes([0.10, btn_y, 0.07, btn_h])
-            self.btn_save_xrd = Button(ax_save_xrd, 'Save XRD\nSpectra', color='yellow', hovercolor='khaki')
-            self.btn_save_xrd.on_clicked(self.save_consolidated_xrd_spectrum); self.btn_save_xrd.label.set_fontsize(7)
+            self.btn_save_xrd = figure_button(
+                [0.10, btn_y, 0.07, btn_h], 'Save XRD\nSpectra', self.save_consolidated_xrd_spectrum)
             
-            ax_toggle = self.fig.add_axes([0.18, btn_y, 0.09, btn_h])
             label_toggle = "Switch to\nPolygon" if self.sync.mode == 'rect' else "Switch to\nRectangle"
-            self.btn_toggle = Button(ax_toggle, label_toggle, color='yellow', hovercolor='khaki')
-            self.btn_toggle.on_clicked(self.toggle_selection_mode); self.btn_toggle.label.set_fontsize(7)
+            self.btn_toggle = figure_button(
+                [0.18, btn_y, 0.09, btn_h], label_toggle, self.toggle_selection_mode)
 
-            ax_theme = self.fig.add_axes([0.28, btn_y, 0.08, btn_h])
             label_theme = "Switch to\nGray" if self.sync.use_color else "Switch to\nColor"
-            self.btn_theme = Button(ax_theme, label_theme, color='yellow', hovercolor='khaki')
-            self.btn_theme.on_clicked(self.toggle_theme); self.btn_theme.label.set_fontsize(7)
+            self.btn_theme = figure_button(
+                [0.28, btn_y, 0.08, btn_h], label_theme, self.toggle_theme)
 
-            ax_save_imgs = self.fig.add_axes([0.37, btn_y, 0.08, btn_h])
-            self.btn_save_imgs = Button(ax_save_imgs, 'Save All\nImages', color='yellow', hovercolor='khaki')
-            self.btn_save_imgs.on_clicked(self.request_image_export); self.btn_save_imgs.label.set_fontsize(7)
+            self.btn_save_imgs = figure_button(
+                [0.37, btn_y, 0.08, btn_h], 'Save All\nImages', self.request_image_export)
 
-            ax_save_pm3d = self.fig.add_axes([0.46, btn_y, 0.14, btn_h])
-            self.btn_save_pm3d = Button(ax_save_pm3d, 'Save XANES\nSpectra for PCA/CA', color='yellow', hovercolor='khaki')
-            self.btn_save_pm3d.on_clicked(self.save_pymca_stack_call); self.btn_save_pm3d.label.set_fontsize(7)
+            self.btn_save_pm3d = figure_button(
+                [0.46, btn_y, 0.14, btn_h], 'Save XANES\nSpectra for PCA/CA', self.save_pymca_stack_call)
 
-            ax_save_pm4d = self.fig.add_axes([0.61, btn_y, 0.24, btn_h])
-            self.btn_save_pm4d = Button(ax_save_pm4d, 'Save XRF Spectra for Elemental\nAnalysis using PyMca', color='yellow', hovercolor='khaki')
-            self.btn_save_pm4d.on_clicked(self.save_pymca_4d_stack_call); self.btn_save_pm4d.label.set_fontsize(7)
+            self.btn_save_pm4d = figure_button(
+                [0.61, btn_y, 0.24, btn_h], 'Save XRF Spectra for Elemental\nAnalysis using PyMca', self.save_pymca_4d_stack_call)
         
         # top row elements removed as energy selector is now a decoupled widget
         
@@ -4933,10 +4931,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             eb_x1, eb_x2, eb_y1, eb_y2 = 0.0, 1.0, 0.0, 1.0
 
         if map_roi is None:
-            # Default to 1x1 mm square at the center of the trimmed area
-            center_x = (eb_x1 + eb_x2) / 2.0
-            center_y = (eb_y1 + eb_y2) / 2.0
-            map_roi = [center_x - 0.5, center_x + 0.5, center_y - 0.5, center_y + 0.5]
+            map_roi = [eb_x1, eb_x2, eb_y1, eb_y2]
         
         # Ensure map_roi is within bounds and properly formatted [x1, x2, y1, y2]
         map_roi = [max(min(map_roi[0], map_roi[1]), eb_x1), min(max(map_roi[0], map_roi[1]), eb_x2),
@@ -5463,6 +5458,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             'avg_dependence': avg_dependence, 'mcc_channels': mcc_channels, 
             'mcc_data': mcc_data, 'mcc_maps': mcc_maps, 'show_markers': show_markers,
             'ext_i0_values': ext_i0_values, 'i0_source': i0_source,
+            'notebook': notebook,
             'i0_const_offset': path_pack.get('i0_const_offset', 0.0),
             'i0_const_op': path_pack.get('i0_const_op', 'Add'),
             'ext_i0_df': context_ext_i0_df if use_ext else None,
@@ -5553,7 +5549,8 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         top_controls = [sync.status_widget, btn_refresh]
         export_buttons = [btn_save_xrd, btn_save_imgs, btn_save_pm4d]
         export_panels = [summary.image_export_panel]
-        if single_map_notebook:
+        view_buttons = []
+        if notebook:
             roi_button = widgets.Button(description='Switch to Polygon' if sync.mode == 'rect' else 'Switch to Rectangle')
             color_button = widgets.Button(description='Switch to Gray' if sync.use_color else 'Switch to Color')
 
@@ -5567,18 +5564,19 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
 
             roi_button.on_click(on_roi_mode_click)
             color_button.on_click(on_color_click)
-            top_controls.extend([roi_button, color_button])
-        else:
+            view_buttons = [roi_button, color_button]
+        if not single_map_notebook:
             top_controls.append(ipfy_chk)
             export_buttons = [btn_save_xanes, *export_buttons, btn_save_pm3d]
             export_panels.append(summary.pca_export_panel)
 
         top_controls_row = widgets.HBox(top_controls, layout=widgets.Layout(align_items='center', flex_flow='row wrap'))
         save_controls_row = widgets.HBox(
-            [widgets.HTML("<b style='margin-right: 6px; color: #222;'>Export:</b>"), *export_buttons],
+            [widgets.HTML("<b style='margin-right: 6px; color: #222;'>Export:</b>"), *export_buttons, *view_buttons],
             layout=widgets.Layout(margin='6px 0 4px 0', align_items='center', flex_flow='row wrap'),
         )
-        controls = widgets.VBox([top_controls_row, save_controls_row, *export_panels])
+        controls = widgets.VBox([top_controls_row])
+        export_controls = widgets.VBox([save_controls_row, *export_panels])
 
         # 9. Decoupled & Synced Energy Sliders
         all_energy_sliders = []
@@ -5986,6 +5984,8 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             panels = [controls]
             if not single_map_notebook:
                 panels.append(summary_scroll_box)
+            if notebook:
+                panels.append(export_controls)
             panels.extend([energy_controls, top_map_scrollbar, map_scroll_box, bottom_energy_bar])
             if notebook:
                 sync.dashboard_widget = widgets.VBox(panels).add_class('sgm-dashboard')
