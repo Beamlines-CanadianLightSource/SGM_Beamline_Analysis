@@ -1,5 +1,6 @@
 import os
 import sys
+import textwrap
 
 # Prevent OpenMP duplicate runtime warnings from threadpoolctl / scikit-learn
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -20,6 +21,14 @@ from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 from analyze_sgm_bsky_data import get_sdd_label
 from analysis_output_utils import create_analysis_run
+
+def _comparison_title(title, scan_name, i0_info, fig):
+    width = max(16, min(56, int(fig.get_figwidth() * 8)))
+    return "\n".join((
+        textwrap.fill(title, width=width),
+        textwrap.fill(scan_name, width=width, break_on_hyphens=False),
+        textwrap.fill(f"[Normalized: {i0_info}]", width=width, break_on_hyphens=False),
+    ))
 
 def resolve_pca_h5_path(h5_path):
     """
@@ -319,7 +328,7 @@ def plot_multi_detector_results(all_results, h5_path, i0_info=None):
     # --- Figure 1: Eigenimages Comparison ---
     # Reduced by 30% for compact notebook display
     fig_img, axes_img = plt.subplots(n_comp, n_det, figsize=(1.96*n_det, 1.96*n_comp), squeeze=False)
-    fig_img.suptitle(f"PCA Eigenimage Comparison: {scan_name}\n[Normalized: {i0_info}]", fontsize=12, fontweight='bold')
+    fig_img.suptitle(_comparison_title("PCA Eigenimage Comparison", scan_name, i0_info, fig_img), fontsize=12, fontweight='bold')
     
     for c in range(n_comp):
         for d in range(n_det):
@@ -338,14 +347,14 @@ def plot_multi_detector_results(all_results, h5_path, i0_info=None):
             if d == 0:
                 ax.set_ylabel(f"Component {c+1}\nY (mm)")
             
-    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    fig_img.tight_layout()
     img_plot_path = os.path.join(base_dir, f"{scan_name}_pca_comparison_images.png")
     plt.savefig(img_plot_path, dpi=150)
     
     # --- Figure 2: Eigenvectors Comparison ---
     # Reduced by 30% for compact notebook display
     fig_vec, axes_vec = plt.subplots(n_comp, n_det, figsize=(1.96*n_det, 1.54*n_comp), squeeze=False)
-    fig_vec.suptitle(f"PCA Eigenvector (Loading) Comparison: {scan_name}\n[Normalized: {i0_info}]", fontsize=12, fontweight='bold')
+    fig_vec.suptitle(_comparison_title("PCA Eigenvector (Loading) Comparison", scan_name, i0_info, fig_vec), fontsize=12, fontweight='bold')
     
     for c in range(n_comp):
         for d in range(n_det):
@@ -362,7 +371,7 @@ def plot_multi_detector_results(all_results, h5_path, i0_info=None):
             if c == n_comp - 1:
                 ax.set_xlabel("Energy (eV)")
 
-    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    fig_vec.tight_layout()
     vec_plot_path = os.path.join(base_dir, f"{scan_name}_pca_comparison_vectors.png")
     plt.savefig(vec_plot_path, dpi=150)
     

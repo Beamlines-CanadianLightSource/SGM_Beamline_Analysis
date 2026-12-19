@@ -1,7 +1,10 @@
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 import matplotlib.pyplot as plt
 import os
+import re
 import sys
+import textwrap
 import ipywidgets as widgets
 from IPython.display import display, clear_output
 try:
@@ -21,6 +24,7 @@ if script_dir not in sys.path:
 from analyze_map import analyze_map
 from analyze_sgm_bsky_data import get_sdd_label
 import sdd_calibration_utils as sdd_calib
+import sdd_element_roi_utils as elem_roi_utils
 
 def interactive_rgb_overlay(h5_file=None):
     """
@@ -99,7 +103,10 @@ def interactive_rgb_overlay(h5_file=None):
     init_b_roi = [round(float(init_energy_axis[80]), 1), round(float(init_energy_axis[100]), 1)]
 
     # UI Elements
-    det_dropdown = widgets.Dropdown(options=detectors, value=detectors[0], description='Detector:')
+    det_dropdown = widgets.Dropdown(options=detectors, value=detectors[0], description='Detector:',
+                                    tooltip='Detector used for the RGB map.')
+    fit_detector = widgets.Dropdown(options=detectors, value=detectors[0], description='ROI source:',
+                                    tooltip='Detector whose whole-map spectrum is used for fitting.')
     
     btn_save_rgb = widgets.Button(
         description="Save RGB Image (PNG & TIFF)", 
@@ -112,6 +119,24 @@ def interactive_rgb_overlay(h5_file=None):
     r_name = widgets.Text(value='Element 1', description='R Name:', layout=widgets.Layout(width='180px'))
     g_name = widgets.Text(value='Element 2', description='G Name:', layout=widgets.Layout(width='180px'))
     b_name = widgets.Text(value='Element 3', description='B Name:', layout=widgets.Layout(width='180px'))
+    line_options = [("Select an emission line", None)] + [
+        (f"{symbol.capitalize()}-{edge} ({energy:.1f} eV)", (symbol, edge))
+        for (symbol, edge), energy in elem_roi_utils.ELEMENT_EMISSION_LINES.items()
+    ]
+    line_selectors = {
+        color: widgets.Dropdown(options=line_options, value=None, description=f'{color} Element:',
+                                layout=widgets.Layout(width='250px'))
+        for color in ('R', 'G', 'B')
+    }
+    fit_buttons = {
+        color: widgets.Button(description=f'Fit {color} Gaussian', button_style='info',
+                              tooltip='Fit this emission line using the ROI source detector and the whole map.')
+        for color in ('R', 'G', 'B')
+    }
+    fit_status = {color: widgets.Label(value='') for color in ('R', 'G', 'B')}
+    sigma_input = widgets.FloatText(value=2.0, description='ROI ±σ:',
+                                    tooltip='ROI half-width in fitted Gaussian standard deviations.',
+                                    layout=widgets.Layout(width='150px'))
 
     # Numeric FloatText controls for ROI Start & End instead of Sliders
     r_start = widgets.FloatText(value=init_r_roi[0], description='R Start (eV):', layout=widgets.Layout(width='170px'))
@@ -137,6 +162,8 @@ def interactive_rgb_overlay(h5_file=None):
     scroll_plot_container = widgets.VBox([plot_output], layout=widgets.Layout(width='100%', overflow_x='auto', overflow_y='auto'))
 
     current_fig = [None]
+    fit_results = {}
+    updating = [False]
 
     # Pre-load data cache to keep sliders fast
     data_cache = {}
@@ -144,9 +171,9 @@ def interactive_rgb_overlay(h5_file=None):
     def get_data(detector):
         if detector not in data_cache:
             filepath = sdd_files[detector]
-            if not os.path.exists(filepath):
+            if not sdd_source_exists(filepath):
                 return None
-            data_1d = np.fromfile(filepath, dtype=np.uint32)
+            data_1d = read_sdd_source(filepath).reshape(-1)
             num_spectra = len(data_1d) // pixels_per_spectrum
             
             # Align with x, y lengths
@@ -168,30 +195,59 @@ def interactive_rgb_overlay(h5_file=None):
             
             det = det_dropdown.value
             data = get_data(det)
+            fit_det = fit_detector.value
+            fit_data = get_data(fit_det)
             
             if data is None:
                 print(f"Error loading data for {det}")
                 return
+            if fit_data is None:
+                print(f"Error loading data for ROI source {fit_det}")
+                return
                 
             spectra_2d = data['spectra_2d']
-            total_spectrum = data['total_spectrum']
+            total_spectrum = fit_data['total_spectrum']
             limit = data['limit']
             
             curr_x = x[:limit]
             curr_y = y[:limit]
             
-            energy_axis = get_energy_axis(det)
+            energy_axis = get_energy_axis(fit_det)
             
-            fig, (ax_spec, ax_map) = plt.subplots(1, 2, figsize=(fig_width.value, fig_height.value))
+            filename = os.path.basename(h5_file)
+            title_width = max(20, int(fig_width.value * 9))
+            title = "\n".join(textwrap.wrap(filename, width=title_width))
+            title_lines = title.count("\n") + 1
+            stacked = fig_width.value < 7
+            if current_fig[0] is not None:
+                plt.close(current_fig[0])
+            fig, (ax_spec, ax_map) = plt.subplots(
+                2 if stacked else 1, 1 if stacked else 2,
+                figsize=(fig_width.value, fig_height.value * (2 if stacked else 1) + 0.2 * (title_lines - 1)),
+                layout="constrained"
+            )
+            fig.suptitle(title, fontsize=10)
             current_fig[0] = fig
             
             # --- Spectrum Plot ---
             det_lbl = get_sdd_label(det, path_pack)
+            fit_det_lbl = get_sdd_label(fit_det, path_pack)
             ax_spec.plot(energy_axis, np.maximum(total_spectrum, 1e-1), color='black', lw=1)
-            ax_spec.set_title(f"Total Spectrum ({det_lbl})")
+            ax_spec.set_title(f"ROI Source Spectrum ({fit_det_lbl})")
             ax_spec.set_xlabel("Energy (eV)")
             ax_spec.set_ylabel("Total Intensity")
             ax_spec.set_yscale('log') # Use log scale to see smaller peaks easily
+            for color, result in fit_results.items():
+                if result['detector'] != fit_det:
+                    continue
+                fit = result['fit']
+                region = np.abs(energy_axis - result['theory']) <= 100
+                fit_curve = elem_roi_utils.gaussian_with_baseline(
+                    energy_axis[region], fit['baseline'], fit['amplitude'],
+                    fit['peak_center_ev'], fit['sigma_ev'])
+                ax_spec.plot(energy_axis[region], np.maximum(fit_curve, 1e-1),
+                             color={'R': 'red', 'G': 'green', 'B': 'blue'}[color],
+                             linestyle='--', linewidth=1.5, label=f'{color} Gaussian fit')
             
             # Add highlights (using Energy in eV on X-axis)
             r_val_start, r_val_end = min(r_start.value, r_end.value), max(r_start.value, r_end.value)
@@ -235,17 +291,19 @@ def interactive_rgb_overlay(h5_file=None):
             ax_map.scatter(curr_x, curr_y, c=rgb_array, marker='s', s=marker_size_slider.value, edgecolors='none')
                 
             ax_map.set_aspect('equal')
-            ax_map.set_title(f"RGB Composite Map ({det_lbl}) - {os.path.basename(h5_file)}")
+            ax_map.set_title(f"RGB Composite Map ({det_lbl})")
             ax_map.set_xlabel("Hexapod X")
             ax_map.set_ylabel("Hexapod Y")
             
             # Custom legend for the map
-            r_patch = mpatches.Patch(color='red', label=r_lbl)
-            g_patch = mpatches.Patch(color='green', label=g_lbl)
-            b_patch = mpatches.Patch(color='blue', label=b_lbl)
-            ax_map.legend(handles=[r_patch, g_patch, b_patch], loc='upper right', bbox_to_anchor=(1.35, 1))
-            
-            plt.tight_layout()
+            r_patch = mpatches.Patch(color='red', label=textwrap.fill(r_lbl, width=22))
+            g_patch = mpatches.Patch(color='green', label=textwrap.fill(g_lbl, width=22))
+            b_patch = mpatches.Patch(color='blue', label=textwrap.fill(b_lbl, width=22))
+            ax_map.legend(handles=[r_patch, g_patch, b_patch], loc='upper left',
+                          bbox_to_anchor=(1.02, 1), borderaxespad=0, fontsize=8)
+
+            fig.canvas.draw()
+            fig.set_layout_engine("none")
             plt.show()
 
     def on_save_clicked(b):
@@ -259,7 +317,11 @@ def interactive_rgb_overlay(h5_file=None):
             
             scan_name = path_pack.get('scan_name', 'scan')
             det_name = det_dropdown.value
-            base_name = f"{scan_name}_RGB_Overlay_{det_name}"
+            labels = []
+            for color, name in (('R', r_name.value), ('G', g_name.value), ('B', b_name.value)):
+                safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .')
+                labels.append(f"{color}-{safe_name}")
+            base_name = f"{scan_name}_RGB_Overlay_{det_name}_{'_'.join(labels)}"
             
             png_path = os.path.join(target_dir, f"{base_name}.png")
             tif_path = os.path.join(target_dir, f"{base_name}.tiff")
@@ -280,16 +342,99 @@ def interactive_rgb_overlay(h5_file=None):
 
     btn_save_rgb.on_click(on_save_clicked)
 
+    channel_widgets = {
+        'R': (r_name, r_start, r_end),
+        'G': (g_name, g_start, g_end),
+        'B': (b_name, b_start, b_end),
+    }
+
+    def fit_channel(color):
+        selected = line_selectors[color].value
+        if selected is None:
+            fit_status[color].value = 'Select an emission line first.'
+            return
+        detector = fit_detector.value
+        try:
+            calibration = calib_data[detector]
+            gain, offset = float(calibration['gain']), float(calibration['offset'])
+            valid = np.isfinite(gain) and gain > 0 and np.isfinite(offset) and (gain != 1.0 or offset != 0.0)
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            fit_status[color].value = f'Missing or invalid calibration for {detector}; run SDD calibration.'
+            return
+        if not np.isfinite(sigma_input.value) or sigma_input.value <= 0:
+            fit_status[color].value = 'ROI width must be positive and finite.'
+            return
+        data = get_data(detector)
+        if data is None or data['limit'] == 0:
+            fit_status[color].value = f'No spectra available for {detector}.'
+            return
+        symbol, edge = selected
+        theory = elem_roi_utils.get_theoretical_emission_energy(symbol, edge)
+        if theory is None:
+            fit_status[color].value = f'No reference emission energy for {symbol}-{edge}.'
+            return
+        result = elem_roi_utils.fit_gaussian_xrf_roi(
+            get_energy_axis(detector), data['total_spectrum'], theory, n_sigma=sigma_input.value)
+        if not result['fit_success']:
+            fit_status[color].value = f"Gaussian fit failed: {result.get('failure_reason', 'unknown reason')}. ROI unchanged."
+            return
+        name, start, end = channel_widgets[color]
+        updating[0] = True
+        try:
+            name.value = f'{symbol.capitalize()}-{edge}'
+            start.value = result['roi_min_ev']
+            end.value = result['roi_max_ev']
+        finally:
+            updating[0] = False
+        fit_results[color] = {'detector': detector, 'theory': theory, 'fit': result}
+        fit_status[color].value = (f"{detector}: peak {result['peak_center_ev']:.1f} eV, "
+                                   f"FWHM {result['fwhm_ev']:.1f} eV")
+        update_plot()
+
+    def on_line_changed(color):
+        fit_results.pop(color, None)
+        fit_status[color].value = 'Click Fit Gaussian to apply; current ROI is unchanged.'
+        update_plot()
+
+    def on_roi_changed(color):
+        if updating[0]:
+            return
+        if fit_results.pop(color, None) is not None:
+            fit_status[color].value = 'Manual ROI; fit again to update the Gaussian.'
+        update_plot()
+
+    def on_fit_detector_changed(change):
+        for color in fit_results:
+            fit_status[color].value = 'ROI source changed; refit for the selected detector.'
+        fit_results.clear()
+        update_plot(change)
+
+    def on_display_changed(change):
+        if not updating[0]:
+            update_plot(change)
+
     # Link events
-    det_dropdown.observe(update_plot, names='value')
-    for w in [r_name, g_name, b_name, r_start, r_end, g_start, g_end, b_start, b_end, r_contrast, g_contrast, b_contrast, fig_width, fig_height, marker_size_slider]:
-        w.observe(update_plot, names='value')
+    det_dropdown.observe(on_display_changed, names='value')
+    fit_detector.observe(on_fit_detector_changed, names='value')
+    for color, (_, start, end) in channel_widgets.items():
+        line_selectors[color].observe(lambda change, c=color: on_line_changed(c), names='value')
+        fit_buttons[color].on_click(lambda button, c=color: fit_channel(c))
+        start.observe(lambda change, c=color: on_roi_changed(c), names='value')
+        end.observe(lambda change, c=color: on_roi_changed(c), names='value')
+    for w in [r_name, g_name, b_name, r_contrast, g_contrast, b_contrast, fig_width, fig_height, marker_size_slider]:
+        w.observe(on_display_changed, names='value')
 
     accordion = widgets.Accordion(children=[
         widgets.VBox([
             widgets.HBox([r_name, r_start, r_end, r_contrast]),
+            widgets.HBox([line_selectors['R'], fit_buttons['R'], fit_status['R']], layout=widgets.Layout(flex_flow='row wrap')),
             widgets.HBox([g_name, g_start, g_end, g_contrast]),
-            widgets.HBox([b_name, b_start, b_end, b_contrast])
+            widgets.HBox([line_selectors['G'], fit_buttons['G'], fit_status['G']], layout=widgets.Layout(flex_flow='row wrap')),
+            widgets.HBox([b_name, b_start, b_end, b_contrast]),
+            widgets.HBox([line_selectors['B'], fit_buttons['B'], fit_status['B']], layout=widgets.Layout(flex_flow='row wrap')),
+            sigma_input,
         ]),
         widgets.VBox([
             widgets.HBox([fig_width, fig_height]),
@@ -300,7 +445,8 @@ def interactive_rgb_overlay(h5_file=None):
     accordion.set_title(1, 'Display & Scaling Controls')
     
     ui = widgets.VBox([
-        widgets.HBox([det_dropdown, btn_save_rgb, save_status]), 
+        widgets.HBox([det_dropdown, btn_save_rgb, save_status, fit_detector],
+                     layout=widgets.Layout(flex_flow='row wrap')),
         accordion, 
         scroll_plot_container
     ])

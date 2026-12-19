@@ -133,6 +133,9 @@ def _plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_ro
     if not data_packs:
         print("No scans to plot.", file=sys.stderr)
         return
+    if any(pack.get('legacy_format') for pack in data_packs if pack):
+        print("Error: Batch plotting older SGM scans is not yet supported; plot each scan individually.", file=sys.stderr)
+        return
 
     # Disable auto-display temporarily to prevent duplicate plotting in Jupyter
     plt.ioff()
@@ -1260,6 +1263,9 @@ def plot_sgm_bsky_data_batch(data_packs, channel_roi=None, xrf_roi=None, map_roi
     """
     if not data_packs:
         print("No scans to plot.", file=sys.stderr)
+        return
+    if any(pack.get('legacy_format') for pack in data_packs if pack):
+        print("Error: Batch plotting older SGM scans is not yet supported; plot each scan individually.", file=sys.stderr)
         return
     from IPython import get_ipython
     if getattr(get_ipython(), "kernel", None) is not None:

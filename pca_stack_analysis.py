@@ -1,4 +1,5 @@
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 import matplotlib.pyplot as plt
 import sys
 import os
@@ -48,11 +49,11 @@ def pca_stack_analysis(path_pack, n_components=5):
 
         # Helper function for lazy loading
         def load_energy_slice(filepath, n_pixels, pixels_per_spectrum=256):
-            if not filepath or not os.path.exists(filepath):
+            if not filepath or not sdd_source_exists(filepath):
                 return np.full((n_pixels, pixels_per_spectrum), np.nan, dtype=np.float32)
             
             try:
-                data_1d = np.fromfile(filepath, dtype=np.uint32)
+                data_1d = read_sdd_source(filepath).reshape(-1)
                 num_spectra = len(data_1d) // pixels_per_spectrum
                 
                 if num_spectra != n_pixels:
@@ -63,7 +64,8 @@ def pca_stack_analysis(path_pack, n_components=5):
                     return spectra_2d
                 else:
                     return data_1d.reshape((num_spectra, pixels_per_spectrum)).astype(np.float32)
-            except Exception:
+            except Exception as exc:
+                print(f"Error reading SDD data {filepath}: {exc}", file=sys.stderr)
                 return np.full((n_pixels, pixels_per_spectrum), np.nan, dtype=np.float32)
 
         # --- Main Loop for each Detector ---

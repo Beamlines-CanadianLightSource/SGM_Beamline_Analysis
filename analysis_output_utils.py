@@ -7,6 +7,15 @@ import shutil
 import h5py
 
 
+def analysis_scan_directory(h5_path):
+    """Return the input scan directory for a numbered analysis run or ordinary file."""
+    directory = Path(h5_path).resolve().parent
+    if (directory.parent.name in ("PCA Analysis", "Cluster Analysis")
+            and re.fullmatch(r"Run_\d+", directory.name)):
+        return directory.parent.parent
+    return directory
+
+
 def create_analysis_run(h5_path, analysis_name, parameters):
     """Create an independent HDF5 copy in a new, exclusively reserved run folder."""
     source = Path(h5_path).resolve()
@@ -14,10 +23,7 @@ def create_analysis_run(h5_path, analysis_name, parameters):
     with h5py.File(source, "r"):
         pass
 
-    scan_dir = source.parent
-    if (scan_dir.parent.name in ("PCA Analysis", "Cluster Analysis")
-            and re.fullmatch(r"Run_\d+", scan_dir.name)):
-        scan_dir = scan_dir.parent.parent
+    scan_dir = analysis_scan_directory(source)
     analysis_dir = scan_dir / analysis_name
     analysis_dir.mkdir(parents=True, exist_ok=True)
     run_number = 1

@@ -12,7 +12,8 @@ except (ImportError, ModuleNotFoundError):
     tk = None
     filedialog = None
 
-from alignment_utils import format_num_val, safe_filedialog_call, HAS_GUI
+from alignment_utils import format_num_val, safe_filedialog_call, safe_messagebox_askyesno, HAS_GUI
+from legacy_sgm_sources import legacy_map_metadata, build_legacy_pack
 import datetime
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".last_dir.json")
@@ -207,9 +208,9 @@ def browse_for_file():
     func = getattr(filedialog, 'askopenfilename', 'askopenfilename') if filedialog else 'askopenfilename'
     file_path = safe_filedialog_call(
         func,
-        title="Select HDF5 Stack File",
+        title="Select Scan File",
         initialdir=last_dir,
-        filetypes=[("HDF5 files", "*.h5"), ("All files", "*.*")]
+        filetypes=[("HDF5 and NeXus files", "*.h5 *.hdf5 *.nxs"), ("All files", "*.*")]
     )
     return file_path
 
@@ -405,7 +406,7 @@ def detect_energy_regions(energies):
         
     return ", ".join(regions)
 
-def analyze_sgm_bsky_data(file_path=None, verbose=True):
+def analyze_sgm_bsky_data(file_path=None, verbose=True, legacy_mode=None):
     """
     Scans data in the given HDF5 file's directory and returns a dictionary
     of file paths and metadata, organized by energy and detector.
@@ -413,10 +414,13 @@ def analyze_sgm_bsky_data(file_path=None, verbose=True):
     Args:
         file_path (str, optional): The path to the HDF5 file from a stack scan.
                                    If None, opens a file browser.
+        legacy_mode (str, optional): For an older gridded file, "image" loads
+            only that map and "stack" loads the .h5 maps in its folder.
         
     Returns:
         dict: A dictionary containing energies, coordinates, metadata, and data file paths.
     """
+    browsing = file_path is None
     if file_path is None:
         file_path = browse_for_file()
         
@@ -538,6 +542,59 @@ def analyze_sgm_bsky_data(file_path=None, verbose=True):
             return None
 
     with f:
+        try:
+            legacy = legacy_map_metadata(file_path)
+            if legacy is not None:
+                if legacy_mode not in (None, "image", "stack"):
+                    raise ValueError("legacy_mode must be 'image' or 'stack'")
+                if legacy_mode is None and browsing and HAS_GUI and legacy["gridded"]:
+                    siblings = glob.glob(os.path.join(os.path.dirname(file_path), "*.h5"))
+                    if len(siblings) > 1:
+                        legacy_mode = "stack" if safe_messagebox_askyesno(
+                            "Older SGM data",
+                            "Load all gridded .h5 files in this folder as a stack?\n"
+                            "Choose No to load only the selected image."
+                        ) else "image"
+                data_pack.update(build_legacy_pack(file_path, legacy, stack=legacy_mode == "stack"))
+                data_pack["h5_dir"] = os.path.dirname(os.path.abspath(file_path))
+                data_pack["save_dir"] = resolve_preprocessed_save_dir(data_pack["h5_dir"])
+                data_pack["date"] = robust_extract_date(file_path)
+                if legacy_mode == "stack":
+                    data_pack["scan_type"] = "stack"
+                elif len(np.unique(data_pack["x"])) > 1 and len(np.unique(data_pack["y"])) > 1:
+                    data_pack["scan_type"] = "image"
+                else:
+                    data_pack["scan_type"] = "line scan"
+                if verbose:
+                    print(f"  Older SGM {data_pack['scan_type']}: {data_pack['Number of images']} image(s)")
+                    print(f"  Source layout: {'gridded image' if legacy['gridded'] else 'raw measured positions'}")
+                    print(f"  Incident energies (eV): {data_pack['energies']}")
+                    print(f"  Scan name: {data_pack['scan_name']}")
+                    if data_pack["sample_name"] == "N/A":
+                        print("  Sample name not recorded in this file.")
+                    else:
+                        print(f"  Sample name: {data_pack['sample_name']}")
+                    dimension_label = "Grid dimensions" if legacy["gridded"] else "Unique X and Y coordinates"
+                    print(f"  {dimension_label}: {data_pack['nx']} x {data_pack['ny']}")
+                    print(f"  Coordinates: {data_pack['coordinates']}")
+                    print(f"  Pixel spacing: {data_pack['pixel_size']}")
+                    print(f"  Exit slit gap (µm): {data_pack['exit_slit_gap']}")
+                    print(f"  XPS Z (mm): {data_pack['xps_z']}")
+                    print(f"  Stripe: {data_pack['strip']}")
+                    print(f"  SPEC command: {data_pack['command']}")
+                    if legacy_mode == "stack" and any(
+                        data_pack[key] == "N/A" and any(
+                            values[key] is not None
+                            for values in data_pack["legacy_metadata_per_image"].values()
+                        ) for key in ("exit_slit_gap", "xps_z", "strip", "command")
+                    ):
+                        print("  Varying or incomplete values are in legacy_metadata_per_image by energy.")
+                    if data_pack["legacy_resampled"]:
+                        print("  Images are interpolated onto the common region of the first grid.")
+                return data_pack
+        except (ValueError, KeyError, OSError) as exc:
+            print(f"Error loading older SGM data: {exc}", file=sys.stderr)
+            return None
         stack_dir = os.path.dirname(file_path)
         data_pack['h5_dir'] = stack_dir
         data_pack['save_dir'] = resolve_preprocessed_save_dir(stack_dir)
@@ -878,7 +935,7 @@ def analyze_sgm_bsky_data(file_path=None, verbose=True):
     return data_pack
 
 
-def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title="CLS Beamline Data Explorer", auto_display=True, on_select_folder=None, file_button_label="Select File"):
+def browse_beamline_data(start_dir=None, on_load=None, file_filter=None, title="CLS Beamline Data Explorer", auto_display=True, on_select_folder=None, file_button_label="Select File"):
     """
     Launches an interactive, non-blocking Jupyter GUI browser for CLS Loki beamline data.
     Allows navigating through subfolders and selecting .h5 stack files or .csv files directly inside JupyterLab.
@@ -905,6 +962,8 @@ def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title=
     base_dir = next((p for p in candidates if p and os.path.isdir(p)), os.getcwd())
 
     # Support multiple extensions (e.g. '.h5' or ('.csv', '.txt') or '.csv')
+    if file_filter is None:
+        file_filter = (".h5", ".hdf5", ".nxs") if on_load is None else ".h5"
     if isinstance(file_filter, str):
         filters = (file_filter.lower(),)
     else:
@@ -923,6 +982,12 @@ def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title=
     file_select = widgets.Select(description=lbl_files, rows=6, layout=widgets.Layout(width="650px"))
     btn_open = widgets.Button(description="Open Selected Folder", button_style="info", layout=widgets.Layout(width="200px"))
     btn_load = widgets.Button(description=file_button_label, button_style="success", icon="folder-open", layout=widgets.Layout(width="200px"))
+    legacy_choice = widgets.Dropdown(
+        options=[("Choose image or stack", None), ("Selected image", "image"),
+                 ("All .h5 maps in this folder", "stack")],
+        value=None, description="Older SGM:",
+        layout=widgets.Layout(display="none", width="400px")
+    )
     status_msg = widgets.HTML(value=f"<i>Select a folder to navigate, or select a file to load</i>")
     load_output = widgets.Output()
 
@@ -995,12 +1060,28 @@ def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title=
             if on_load and callable(on_load):
                 on_load(full_path)
             else:
-                if chosen_file.lower().endswith('.h5'):
+                if chosen_file.lower().endswith(('.h5', '.hdf5', '.nxs')):
                     import __main__
                     setattr(__main__, 'sgm_data', None)
+                    needs_choice = False
+                    if (chosen_file.lower().endswith(".h5")
+                            and len(glob.glob(os.path.join(path_box.value.strip(), "*.h5"))) > 1):
+                        try:
+                            legacy = legacy_map_metadata(full_path)
+                        except (OSError, ValueError, KeyError) as exc:
+                            status_msg.value = f"<b style='color:red;'>Could not inspect file: {exc}</b>"
+                            return
+                        needs_choice = legacy is not None and legacy["gridded"]
+                    if needs_choice and legacy_choice.value is None:
+                        legacy_choice.layout.display = ""
+                        status_msg.value = "<b>Choose an older SGM image or stack, then select the file again.</b>"
+                        return
                     with load_output:
                         load_output.clear_output(wait=True)
-                        res = analyze_sgm_bsky_data(full_path)
+                        if needs_choice:
+                            res = analyze_sgm_bsky_data(full_path, legacy_mode=legacy_choice.value)
+                        else:
+                            res = analyze_sgm_bsky_data(full_path)
                     setattr(__main__, 'sgm_data', res)
                     if res:
                         status_msg.value = f"<b style='color:green;'>✓ Successfully loaded:</b> {chosen_file} (stored in <code>sgm_data</code>)"
@@ -1014,6 +1095,11 @@ def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title=
     btn_open.on_click(on_open_clicked)
     btn_up.on_click(on_up_clicked)
     btn_load.on_click(on_load_clicked)
+    def reset_legacy_choice(change):
+        legacy_choice.value = None
+        legacy_choice.layout.display = "none"
+
+    file_select.observe(reset_legacy_choice, names="value")
     path_box.observe(lambda c: refresh_view(), names="value")
     sort_dropdown.observe(lambda c: refresh_view(), names="value")
 
@@ -1024,7 +1110,8 @@ def browse_beamline_data(start_dir=None, on_load=None, file_filter=".h5", title=
         folder_select,
         btn_open,
         file_select,
-        btn_load
+        btn_load,
+        legacy_choice
     ]
     if on_select_folder is not None:
         btn_folder = widgets.Button(description="Add Current Folder", layout=widgets.Layout(width="200px"))

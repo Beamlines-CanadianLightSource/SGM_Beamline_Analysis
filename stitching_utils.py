@@ -1,6 +1,7 @@
 import numpy as np
 import h5py
 import os
+import sys
 import shutil
 import re
 import io
@@ -11,6 +12,22 @@ from IPython.display import display
 from analyze_sgm_bsky_data import analyze_sgm_bsky_data, get_last_dir, save_last_dir, resolve_preprocessed_save_dir
 from save_pymca_stack_h5 import get_user_file_action
 from alignment_utils import HAS_GUI, get_masked_triangulation
+
+
+def _stitched_source_name(scan_name):
+    name = re.sub(
+        r'(?i)_map_\d{4}[-_]\d{2}[-_]\d{2}_\d{6}(?:_[+-]?\d+(?:\.\d+)?eV)?$',
+        '', str(scan_name)
+    )
+    return re.sub(r'(?i)_map$', '', name)
+
+
+def _stitched_output_name(tag, energies):
+    name = f"Stitched_{tag}"
+    if len(energies) == 1:
+        name += f"_{energies[0]:.1f}eV"
+    return name
+
 
 def apply_asymmetric_trim(x, y, data_indices, left=0, right=0, top=0, bottom=0):
     """
@@ -566,6 +583,8 @@ def interactive_stitching_trim(h5_files=None, channel_roi=None, auto_trim=False,
                 print("          This may cause data overlap and visualization artifacts (like 'filling in' gaps).")
 
         data_packs = [analyze_sgm_bsky_data(f, verbose=False) for f in files_to_trim]
+        if any(dp and dp.get('legacy_format') for dp in data_packs):
+            raise ValueError("Stitching older SGM scans is not yet supported.")
         num_maps = len(data_packs)
         
         # Determine target preprocessed output directory for baking
@@ -1286,10 +1305,14 @@ def stitch_quadrant_maps(h5_files=None, output_dir=None, trims=None, trim_mode='
     for f in h5_files:
         data_packs.append(analyze_sgm_bsky_data(f, verbose=False))
         
+    if any(dp and dp.get('legacy_format') for dp in data_packs):
+        raise ValueError("Stitching older SGM scans is not yet supported.")
+
     if not data_packs:
         return None
         
     ref_dp = data_packs[0]
+    original_energies = [np.asarray(dp.get('energies', []), dtype=float).copy() for dp in data_packs]
 
     # Determine common energies and detectors
     all_energies_sets = [set(np.round(dp['energies'], 2)) for dp in data_packs if len(dp.get('energies', [])) > 0]
@@ -1377,20 +1400,13 @@ def stitch_quadrant_maps(h5_files=None, output_dir=None, trims=None, trim_mode='
     top_left_scan = spatial_scores[0][1]
     bottom_right_scan = spatial_scores[-1][1]
     
-    if top_left_scan != bottom_right_scan:
-        stitched_tag = f"{top_left_scan}_to_{bottom_right_scan}"
-    else:
-        stitched_tag = top_left_scan
+    stitched_tag = "_".join(_stitched_source_name(name) for _, name in spatial_scores)
 
     # Determine master folder name for the stitched dataset
-    if len(common_energies) == 1:
-        energy_str = f"{common_energies[0]:.2f}".replace('.', '_')
-        master_folder_name = f"Stitched_{stitched_tag}_{energy_str}eV"
-    else:
-        master_folder_name = f"Stitched_{stitched_tag}"
+    master_folder_name = _stitched_output_name(stitched_tag, common_energies)
 
     master_folder_path = os.path.join(output_dir, master_folder_name)
-    new_h5_name = f"Stitched_{stitched_tag}.h5"
+    new_h5_name = f"{master_folder_name}.h5"
     new_h5_path = os.path.join(master_folder_path, new_h5_name)
     
     # --- Overwrite & Rename Check ---
@@ -1398,16 +1414,13 @@ def stitch_quadrant_maps(h5_files=None, output_dir=None, trims=None, trim_mode='
         if not HAS_GUI:
             print(f"[Notice] Stitched dataset '{master_folder_name}' already exists. Auto-incrementing name for headless run.")
             counter = 2
-            while os.path.exists(os.path.join(output_dir, f"{master_folder_name}_v{counter}")):
+            while os.path.exists(os.path.join(output_dir, _stitched_output_name(
+                    f"{stitched_tag}_v{counter}", common_energies))):
                 counter += 1
             stitched_tag = f"{stitched_tag}_v{counter}"
-            if len(common_energies) == 1:
-                energy_str = f"{common_energies[0]:.2f}".replace('.', '_')
-                master_folder_name = f"Stitched_{stitched_tag}_{energy_str}eV"
-            else:
-                master_folder_name = f"Stitched_{stitched_tag}"
+            master_folder_name = _stitched_output_name(stitched_tag, common_energies)
             master_folder_path = os.path.join(output_dir, master_folder_name)
-            new_h5_name = f"Stitched_{stitched_tag}.h5"
+            new_h5_name = f"{master_folder_name}.h5"
             new_h5_path = os.path.join(master_folder_path, new_h5_name)
             print(f"  -> Saving dataset under new folder name: {master_folder_name}")
         else:
@@ -1443,14 +1456,14 @@ def stitch_quadrant_maps(h5_files=None, output_dir=None, trims=None, trim_mode='
                             new_tag = new_tag[:-3]
                             
                         stitched_tag = new_tag
-                        if len(common_energies) == 1:
-                            energy_str = f"{common_energies[0]:.2f}".replace('.', '_')
-                            master_folder_name = f"Stitched_{stitched_tag}_{energy_str}eV"
-                        else:
-                            master_folder_name = f"Stitched_{stitched_tag}"
+                        master_folder_name = _stitched_output_name(stitched_tag, common_energies)
                             
                         master_folder_path = os.path.join(output_dir, master_folder_name)
-                        new_h5_name = f"Stitched_{stitched_tag}.h5"
+                        if os.path.exists(master_folder_path):
+                            print(f"  [ERROR] Dataset folder already exists: {master_folder_path}", file=sys.stderr)
+                            root.destroy()
+                            return None
+                        new_h5_name = f"{master_folder_name}.h5"
                         new_h5_path = os.path.join(master_folder_path, new_h5_name)
                         print(f"  -> Saving dataset under new folder name: {master_folder_name}")
                     else:
@@ -1511,6 +1524,7 @@ def stitch_quadrant_maps(h5_files=None, output_dir=None, trims=None, trim_mode='
             map_grp = sm_group.create_group(f"map_{i+1}")
             map_grp.attrs['source_file'] = os.path.abspath(h5_files[i])
             map_grp.attrs['scan_name'] = str(dp.get('scan_name', f'Map_{i+1}'))
+            map_grp.create_dataset('source_energies', data=original_energies[i])
             
             # Store trim distance parameters (in mm)
             map_grp.create_dataset('trim_left_mm', data=left)

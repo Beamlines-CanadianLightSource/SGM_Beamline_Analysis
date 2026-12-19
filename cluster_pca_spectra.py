@@ -1,4 +1,5 @@
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 import matplotlib.pyplot as plt
 import sys
 import os
@@ -46,7 +47,7 @@ def cluster_pca_spectra(path_pack, n_clusters=4, n_components=10):
             for energy in all_energies:
                 sdd_filepath = path_pack['sdd_files'][det_name].get(energy)
                 
-                if not sdd_filepath or not os.path.exists(sdd_filepath):
+                if not sdd_filepath or not sdd_source_exists(sdd_filepath):
                     pixels_per_spectrum = 256
                     nan_spectra = np.full((x_coords.size, pixels_per_spectrum), np.nan)
                     hyperspectral_data_list.append(nan_spectra)
@@ -54,7 +55,7 @@ def cluster_pca_spectra(path_pack, n_clusters=4, n_components=10):
 
                 try:
                     pixels_per_spectrum = 256
-                    data_1d = np.fromfile(sdd_filepath, dtype=np.uint32)
+                    data_1d = read_sdd_source(sdd_filepath).reshape(-1)
                     num_spectra = len(data_1d) // pixels_per_spectrum
 
                     if num_spectra != x_coords.size:

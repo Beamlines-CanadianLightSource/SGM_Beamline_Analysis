@@ -1,9 +1,11 @@
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 print("\n[VERSION] Dashboard Engine v2.7 (GLOBAL SYNCED SLIDERS)\n")
 import matplotlib.pyplot as plt
 import logging
 logging.getLogger('matplotlib.font_manager').setLevel(logging.ERROR)
 from matplotlib.figure import Figure
+from matplotlib.image import AxesImage
 from matplotlib.transforms import Bbox
 import sys
 import os
@@ -41,7 +43,7 @@ from alignment_utils import (
     grid_interpolate_map, get_safe_save_path, get_tk_root, get_masked_triangulation,
     safe_filedialog_call, console_log, safe_metadata_dialog_call, format_num_val,
     HAS_GUI, safe_messagebox_showinfo, safe_messagebox_showerror, safe_messagebox_showwarning,
-    safe_messagebox_askyesno, safe_simpledialog_askstring
+    safe_messagebox_askyesno, safe_simpledialog_askstring, show_custom_dialog
 )
 import sdd_calibration_utils as sdd_calib
 import sdd_element_roi_utils as elem_roi_utils
@@ -91,13 +93,23 @@ def _show_clipboard_error(msg):
     except:
         print(f"\n[Clipboard Error] {msg}")
 
+def _mark_hover_annotation(selection):
+    selection.annotation.set_gid("sgm-hover")
+
+
 def _copy_fig_to_clipboard(fig, ax=None):
     """Internal helper to copy a figure or specific axis to the Windows clipboard."""
     if not HAS_CLIPBOARD:
         _show_clipboard_error("The 'pywin32' library is missing.\n\nPlease run the following in a terminal or notebook cell to enable copying:\n\npip install pywin32")
         return
     
+    hover_annotations = [
+        (artist, artist.get_visible())
+        for artist in fig.findobj(lambda artist: artist.get_gid() == "sgm-hover")
+    ]
     try:
+        for annotation, _ in hover_annotations:
+            annotation.set_visible(False)
         buf = io.BytesIO()
         if ax is not None:
             # Re-draw to ensure renderer is available
@@ -130,6 +142,11 @@ def _copy_fig_to_clipboard(fig, ax=None):
         print(f"  [Clipboard] Successfully copied {label} to clipboard.")
     except Exception as e:
         print(f"  [Clipboard] Error during copy: {e}")
+    finally:
+        for annotation, visible in hover_annotations:
+            annotation.set_visible(visible)
+        if hover_annotations:
+            fig.canvas.draw_idle()
 
 def _on_dashboard_click(event):
     """Global double-click handler for all dashboard figures."""
@@ -730,11 +747,11 @@ else:
             self.result = None
 
 
-def save_csv_idl(path, rows):
+def save_csv_idl(path, rows, exclusive=False):
     """Reliable binary write for IDL & Excel compatibility (no trailing newline, UTF-8 BOM encoded)."""
     try:
         data_bytes = "\r\n".join(rows).encode('utf-8-sig')
-        with open(path, 'wb') as f:
+        with open(path, 'xb' if exclusive else 'wb') as f:
             f.write(data_bytes)
         print(f"  -> [SAVE] CSV Exported: {path}")
     except Exception as e:
@@ -769,7 +786,7 @@ def format_auto_element_roi_metadata(auto_roi_meta, fallback_element=None, fallb
             f"# Fitted Peak Center: {pk_str} (Calibration Offset: {off_str})",
             f"# Fitted Resolution: FWHM={fwhm_str} (sigma={sig_str})",
             f"# Auto ROI Integration Limits (+/- {n_sig:.1f} sigma): {bounds_str}",
-            f"# Auto Fit Status: {'Converged (Gaussian)' if fit_ok else 'Fallback Centroid'}",
+            f"# Auto Fit Status: {'Converged (Gaussian)' if fit_ok else 'Fallback (' + fit_d.get('fit_method', 'unknown') + ')'}",
         ]
     elif fallback_element:
         edge_str = f" ({fallback_edge}-edge)" if fallback_edge else ""
@@ -814,6 +831,48 @@ def _average_map(context, name, num_energies):
     if counts is None:
         return sums / max(num_energies, 1)
     return np.divide(sums, counts, out=np.full(np.shape(sums), np.nan, dtype=float), where=counts > 0)
+
+
+def _legacy_grid_scatter_marker(path_pack, x, y):
+    """Match scatter marker proportions to a regularly spaced legacy grid."""
+    if not path_pack.get('legacy_gridded'):
+        return 's', 1.0
+    axes = [np.unique(axis) for axis in (x, y)]
+    if any(axis.size < 2 for axis in axes):
+        return 's', 1.0
+    steps = [np.diff(axis) for axis in axes]
+    if any(not np.allclose(step, step[0], rtol=1e-4, atol=1e-10) for step in steps):
+        return 's', 1.0
+    dx, dy = (float(step[0]) for step in steps)
+    longest = max(dx, dy)
+    width, height = dx / longest, dy / longest
+    marker = Path([(-width, -height), (width, -height), (width, height),
+                   (-width, height), (-width, -height)])
+    return marker, longest / min(dx, dy)
+
+
+def _plot_legacy_grid_image(ax, path_pack, x, y, values, cmap, norm=None):
+    if not path_pack.get('legacy_gridded'):
+        return None
+    nx, ny = len(np.unique(x)), len(np.unique(y))
+    if nx < 2 or ny < 2 or nx * ny != len(values):
+        raise ValueError("Legacy image coordinates must form a complete two-dimensional grid")
+    grid_x, grid_y = x.reshape(nx, ny), y.reshape(nx, ny)
+    if not (np.all(grid_x == grid_x[:, :1]) and np.all(grid_y == grid_y[:1, :])):
+        raise ValueError("Legacy image coordinates are not in recorded grid order")
+    return ax.imshow(
+        values.reshape(nx, ny).T, origin='lower',
+        extent=[grid_x[0, 0], grid_x[-1, 0], grid_y[0, 0], grid_y[0, -1]],
+        cmap=cmap, norm=norm, aspect='equal', interpolation='antialiased',
+    )
+
+
+def _set_map_array(artist, values):
+    if isinstance(artist, AxesImage):
+        ny, nx = artist.get_array().shape
+        artist.set_data(values.reshape(nx, ny).T)
+    else:
+        artist.set_array(values)
 
 
 def compute_optimal_scatter_size(ax, x, y, view_xlim=None, view_ylim=None, point_scale=1.0):
@@ -1021,6 +1080,8 @@ class Synchronizer:
         self.n_sigma = n_sigma
         self.auto_element_roi_info = None
         self.auto_roi_label = None
+        self.element_fit_preview = None
+        self.element_fit_previews = None
         self.contrast_percentiles = (0.0, 100.0)
         self.point_size_scale = 1.0
         self.use_log = False 
@@ -1202,10 +1263,27 @@ class Synchronizer:
             if self.summary_dash: self.summary_dash.fig.canvas.draw_idle()
             self.is_syncing = False
 
+    def clear_element_fit(self):
+        if self.auto_element_roi_info is None:
+            return
+        self.auto_element_roi_info = None
+        self.element_fit_preview = None
+        self.element_fit_previews = None
+        if self.auto_roi_label:
+            self.auto_roi_label.value = "Manual ROI selected; fit again to update."
+        if hasattr(self, 'element_fit_image'):
+            self.element_fit_image.layout.display = 'none'
+        contexts = [d.ctx for d in self.dashboards]
+        if self.summary_dash:
+            contexts.append(self.summary_dash.ctx)
+        for context in contexts:
+            context.get('path_pack', {}).pop('auto_element_roi_info', None)
+
     def broadcast_channel_roi(self, source, new_roi):
         if self.is_syncing: return
         self.is_syncing = True
         try:
+            self.clear_element_fit()
             x1, x2 = new_roi
             self.channel_roi = new_roi
             
@@ -1263,10 +1341,13 @@ class Synchronizer:
         self.is_syncing = True
         try:
             e1, e2 = new_roi
+            fit_roi = self.auto_element_roi_info.get('xrf_roi') if self.auto_element_roi_info else None
+            if fit_roi is not None and not np.allclose(new_roi, fit_roi, rtol=0, atol=0.01):
+                self.clear_element_fit()
             self.energy_roi = new_roi
             
             if self.status_widget:
-                self.status_widget.value = f"Energy ROI: {e1:.1f}-{e2:.1f} eV. (Maps updated. Click REFRESH for Summary)"
+                self.status_widget.value = f"Energy ROI: {e1:.1f}-{e2:.1f} eV. (Click REFRESH for Average Map & Summary)"
             
             # Update numeric input widgets if available
             if hasattr(self, 'roi_start_widget') and self.roi_start_widget:
@@ -1300,13 +1381,18 @@ class Synchronizer:
             for d in self.dashboards: d.fig.canvas.draw_idle()
             self.is_syncing = False
 
-    def refit_element_roi(self, element_override=None, edge_override=None, n_sigma=None):
+    def refit_element_roi(self, element_override=None, edge_override=None, n_sigma=None, fit_source='combined'):
         """
         Re-fits Gaussian peak to the element's emission line using the currently selected pixels
         (or active image) and updates the synchronized energy ROI across all detectors and UI widgets.
         """
+        self.element_fit_previews = None
         elem = element_override or self.detected_element
-        edge = edge_override or self.detected_edge
+        edge = edge_override if element_override else self.detected_edge
+        if elem:
+            parsed_elem, parsed_edge = elem_roi_utils.extract_element_and_edge(elem)
+            if parsed_elem:
+                elem, edge = parsed_elem, edge or parsed_edge
         
         # If element is not set, try to extract from scan_name or sample_name
         if not elem:
@@ -1338,24 +1424,44 @@ class Synchronizer:
                 self.status_widget.value = f"[Auto-ROI Warning] No emission line for {elem}-{edge}."
             return None
             
-        self.detected_element = elem
-        self.detected_edge = edge
-        if hasattr(self, 'btn_fit_element') and self.btn_fit_element:
-            self.btn_fit_element.description = f"Auto-Fit {elem} ROI"
-        if n_sigma is not None:
-            self.n_sigma = n_sigma
+        fit_sigma = self.n_sigma if n_sigma is None else n_sigma
+        if not np.isfinite(fit_sigma) or fit_sigma <= 0:
+            print("  [Auto-ROI Warning] The ROI width must be a positive, finite number of sigma.")
+            if self.status_widget:
+                self.status_widget.value = "[Auto-ROI Warning] ROI width must be positive and finite."
+            return None
+
+        sdd_rows = [d for d in self.dashboards if not d.is_mcc]
+        if fit_source != 'combined' and fit_source not in [d.name for d in sdd_rows]:
+            message = f"Selected fit detector {fit_source} has no spectrum at this energy."
+            print(f"  [Auto-ROI Warning] {message}")
+            if self.status_widget:
+                self.status_widget.value = f"[Auto-ROI Warning] {message}"
+            return None
+        for d in sdd_rows:
+            try:
+                calibration = self.sdd_calib_data[d.name]
+                gain, offset = float(calibration['gain']), float(calibration['offset'])
+                valid = np.isfinite(gain) and gain > 0 and np.isfinite(offset) and (gain != 1.0 or offset != 0.0)
+            except (KeyError, TypeError, ValueError):
+                valid = False
+            if not valid:
+                message = f"Missing or invalid XRF calibration for {d.name}; run SDD calibration first."
+                print(f"  [Auto-ROI Warning] {message}")
+                if self.status_widget:
+                    self.status_widget.value = f"[Auto-ROI Warning] {message}"
+                return None
             
         # Collect calibrated spectra for the currently active mask
         e_grid = np.arange(max(0, th_energy - 100), th_energy + 100, 1.0)
         combined_counts = np.zeros_like(e_grid, dtype=float)
         detectors_used = 0
+        spectra = {}
         
-        for d in self.dashboards:
-            if d.is_mcc or not hasattr(d, 's2d_rep') or d.s2d_rep is None:
+        for d in sdd_rows:
+            if getattr(d, 's2d_rep', None) is None:
+                spectra[d.name] = None
                 continue
-            if not self.sdd_calib_data or d.name not in self.sdd_calib_data:
-                continue
-                
             m = get_dynamic_mask(
                 d.ctx['x_coords'][:len(d.s2d_rep)], 
                 d.ctx['y_coords'][:len(d.s2d_rep)], 
@@ -1364,28 +1470,49 @@ class Synchronizer:
                 roi=self.current_roi, 
                 poly=self.current_poly if self.mode == 'poly' else None
             )
-            spec = np.sum(d.s2d_rep[m], axis=0) if np.any(m) else np.sum(d.s2d_rep, axis=0)
+            if not np.any(m):
+                spectra[d.name] = None
+                continue
+            spec, count = _present_sum_and_count(d.s2d_rep[m], axis=0)
+            if not np.any(count):
+                spectra[d.name] = None
+                continue
             
             gain = self.sdd_calib_data[d.name].get('gain', 1.0)
             offset = self.sdd_calib_data[d.name].get('offset', 0.0)
             e_axis_det = sdd_calib.channel_to_energy(np.arange(256), gain, offset)
             
             interp_counts = np.interp(e_grid, e_axis_det, spec, left=0.0, right=0.0)
+            spectra[d.name] = interp_counts
             combined_counts += interp_counts
             detectors_used += 1
-            
-        if detectors_used == 0 or np.max(combined_counts) <= 0:
-            print(f"  [Auto-ROI Warning] Insufficient counts on active pixels to fit {elem} peak.")
+
+        spectra = {'combined': combined_counts if detectors_used else None, **spectra}
+        previews = {}
+        for source, counts in spectra.items():
+            if counts is None or np.max(counts) <= 0:
+                previews[source] = {'counts': counts, 'fit': None, 'error': 'Insufficient counts'}
+                continue
+            fit = elem_roi_utils.fit_gaussian_xrf_roi(
+                e_grid, counts, th_energy, search_half_window_ev=40.0, n_sigma=fit_sigma)
+            previews[source] = {
+                'counts': counts, 'fit': fit,
+                'error': None if fit['fit_success'] else fit.get('failure_reason', 'fit did not converge')
+            }
+        self.element_fit_previews = {'energy': e_grid, 'theory': th_energy, 'sources': previews}
+        selected = previews[fit_source]
+        fit_res = selected['fit']
+        if selected['error']:
+            message = f"Gaussian fit failed for {elem}-{edge} ({fit_source}): {selected['error']}. ROI unchanged."
+            print(f"  [Auto-ROI Warning] {message}")
             if self.status_widget:
-                self.status_widget.value = f"[Auto-ROI Warning] Insufficient counts for {elem}."
+                self.status_widget.value = f"[Auto-ROI Warning] {message}"
             return None
-            
-        fit_res = elem_roi_utils.fit_gaussian_xrf_roi(
-            e_grid, combined_counts, th_energy, 
-            search_half_window_ev=40.0, n_sigma=self.n_sigma
-        )
         roi_min = fit_res['roi_min_ev']
         roi_max = fit_res['roi_max_ev']
+        self.detected_element, self.detected_edge = elem, edge
+        self.n_sigma = fit_sigma
+        self.element_fit_preview = (e_grid, selected['counts'], fit_res, th_energy)
         
         # Save structured auto element ROI metadata
         auto_info = {
@@ -1394,6 +1521,7 @@ class Synchronizer:
             'theoretical_ev': th_energy,
             'xrf_roi': (roi_min, roi_max),
             'fit_details': fit_res,
+            'fit_source': fit_source,
             'n_sigma': self.n_sigma
         }
         self.auto_element_roi_info = auto_info
@@ -1409,13 +1537,13 @@ class Synchronizer:
         self.broadcast_energy_roi(None, (roi_min, roi_max))
         
         shift = fit_res['peak_center_ev'] - th_energy
-        print(f"  [Auto Element ROI] Re-fitted {elem} ({edge}-edge):")
+        print(f"  [Auto Element ROI] Re-fitted {elem} ({edge}-edge), source: {fit_source}:")
         print(f"    Peak center: {fit_res['peak_center_ev']:.1f} eV (Theory: {th_energy:.1f} eV, Offset: {shift:+.1f} eV)")
         print(f"    Resolution: FWHM = {fit_res['fwhm_ev']:.1f} eV (sigma = {fit_res['sigma_ev']:.1f} eV)")
         print(f"    Applied ROI (+/- {self.n_sigma:.1f} sigma): {roi_min:.1f} - {roi_max:.1f} eV")
         
         if self.auto_roi_label:
-            self.auto_roi_label.value = f"{elem} peak: {fit_res['peak_center_ev']:.1f} eV (FWHM: {fit_res['fwhm_ev']:.1f} eV)"
+            self.auto_roi_label.value = f"{fit_source}: {elem} peak {fit_res['peak_center_ev']:.1f} eV (FWHM: {fit_res['fwhm_ev']:.1f} eV)"
         if self.status_widget:
             self.status_widget.value = f"[Auto-ROI] {elem}: {roi_min:.1f}-{roi_max:.1f} eV. Click REFRESH for Summary."
             
@@ -1477,7 +1605,10 @@ class Synchronizer:
             roi_type = "Channel"
             roi_label = f"Ch{current_roi[0]}-{current_roi[1]}"
             
-        if getattr(self, '_last_refresh_roi', None) == (current_roi, self.use_sdd_calib):
+        sd = self.summary_dash or _GLOBAL_SUMMARY_DASH
+        refresh_ctx = sd.ctx if sd else self.dashboards[0].ctx
+        if (getattr(self, '_last_refresh_roi', None) == (current_roi, self.use_sdd_calib)
+                and refresh_ctx.get('_average_map_roi') == _image_roi_state(self, refresh_ctx)):
             import datetime
             timestamp = datetime.datetime.now().strftime("%H:%M:%S")
             print(f"\n[{timestamp}] [GLOBAL REFRESH] Spectral {roi_type} ROI {roi_label} has not changed. Skipping redundant I/O.", flush=True)
@@ -1486,7 +1617,6 @@ class Synchronizer:
             return
             
         self.is_syncing = True 
-        self._last_refresh_roi = (current_roi, self.use_sdd_calib)
         try:
             import datetime
             timestamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -1496,6 +1626,7 @@ class Synchronizer:
             
             sd = self.summary_dash or _GLOBAL_SUMMARY_DASH
             master_ctx = sd.ctx if sd else self.dashboards[0].ctx
+            master_ctx['_average_map_roi'] = None
             
             # 1. Re-calculate the 4D stack from binary files
             path_pack = master_ctx['path_pack']
@@ -1518,12 +1649,10 @@ class Synchronizer:
                 
                 for e_idx, energy in enumerate(all_energies):
                     p = path_pack['sdd_files'][det].get(energy)
-                    if p and os.path.exists(p):
+                    if p and sdd_source_exists(p):
                         try:
-                            with open(p, 'rb') as f:
-                                d1d = np.fromfile(f, dtype=np.uint32)
-                            num_s = min(len(d1d) // 256, num_pixels)
-                            s2d = d1d[:num_s * 256].reshape((num_s, 256))
+                            s2d = read_sdd_source(p)[:num_pixels]
+                            num_s = len(s2d)
                             if roll_shift != 0: s2d = np.roll(s2d, shift=roll_shift, axis=0)
                             inten = np.sum(s2d[:, ch_slice], axis=1)
                             master_ctx['stack_maps'][det][e_idx, :num_s] = inten
@@ -1532,6 +1661,9 @@ class Synchronizer:
                 sums, counts = _present_sum_and_count(master_ctx['stack_maps'][det], axis=0)
                 master_ctx['avg_maps'][det] = sums
                 master_ctx['avg_map_counts'][det] = counts
+
+            master_ctx['_average_map_roi'] = _image_roi_state(self, master_ctx)
+            self._last_refresh_roi = (current_roi, self.use_sdd_calib)
 
             # 2. Update all row dashboards with the new context
             for d in self.dashboards:
@@ -1561,6 +1693,44 @@ class Synchronizer:
             for d in self.dashboards: d.fig.canvas.draw_idle()
             if sd: sd.fig.canvas.draw_idle()
 
+def _image_roi_state(sync, context):
+    return (sync.use_sdd_calib, tuple(sync.energy_roi if sync.use_sdd_calib else context['channel_roi']))
+
+
+def _check_average_map_roi(sync, context):
+    if context.get('_average_map_roi') != _image_roi_state(sync, context):
+        raise ValueError("The stack average uses a different XRF ROI. Click Refresh Plots before saving images.")
+
+
+def _image_export_base(scan_name, detector_name, sync, context):
+    base = f"{scan_name}_{detector_name}"
+    if not detector_name.startswith("mcc"):
+        if sync.use_sdd_calib:
+            low, high = sync.energy_roi
+            roi = f"{float(low)}-{float(high)}eV"
+        else:
+            low, high = context['channel_roi']
+            roi = f"Ch{low}-{high}"
+        base += f"_ROI_{roi}"
+    return base
+
+
+def _image_export_names(scan_name, detector_name, energy, multi_energy, sync, context):
+    base = _image_export_base(scan_name, detector_name, sync, context)
+    names = [f"{base}_{energy:.2f}eV.png", f"{base}_{energy:.2f}eV.tiff"]
+    if multi_energy:
+        names.extend([f"{base}_StackAverage.png", f"{base}_StackAverage.tiff",
+                      f"{base}_Histogram.png"])
+    return names
+
+
+def _image_export_path(directory, filename, suffix):
+    if suffix is None:
+        return get_safe_save_path(directory, filename)
+    base, extension = os.path.splitext(filename)
+    return os.path.join(directory, f"{base}{suffix}{extension}")
+
+
 class DashboardRow:
     def __init__(self, name, sync_obj, context):
         self.name, self.sync = name, sync_obj
@@ -1583,14 +1753,12 @@ class DashboardRow:
             return
 
         p = self.ctx['path_pack']['sdd_files'][self.name].get(self.rep_e)
-        if not p or not os.path.exists(p):
+        if not p or not sdd_source_exists(p):
             self.s2d_rep = np.full((self.ctx['x_coords'].size, 256), np.nan)
             return
         try:
-            with open(p, 'rb') as f:
-                d1d = np.fromfile(f, dtype=np.uint32)
-            num_s = min(len(d1d) // 256, self.ctx['x_coords'].size)
-            data = d1d[:num_s * 256].reshape((num_s, 256))
+            data = read_sdd_source(p)[:self.ctx['x_coords'].size]
+            num_s = len(data)
             if self.ctx['roll_shift'] != 0:
                 data = np.roll(data, shift=self.ctx['roll_shift'], axis=0)
             if num_s == self.ctx['x_coords'].size:
@@ -1675,7 +1843,7 @@ class DashboardRow:
                         self.sync.deconv_type
                     )
                 if len(data) == self.sc_en.get_array().size:
-                    self.sc_en.set_array(data)
+                    _set_map_array(self.sc_en, data)
                     # Apply contrast scaling
                     finite = data[np.isfinite(data)]
                     if finite.size:
@@ -1706,7 +1874,7 @@ class DashboardRow:
                         self.sync.deconv_type
                     )
                 if len(avg_data) == self.sc_avg.get_array().size:
-                    self.sc_avg.set_array(avg_data)
+                    _set_map_array(self.sc_avg, avg_data)
                     # Apply contrast scaling
                     vmin = np.nanpercentile(avg_data, self.sync.contrast_percentiles[0])
                     vmax = np.nanpercentile(avg_data, self.sync.contrast_percentiles[1])
@@ -2070,8 +2238,10 @@ class DashboardRow:
 
         self.fig.canvas.draw_idle()
 
-    def export_images(self, output_dir=None):
+    def export_images(self, output_dir=None, suffix=None):
         """Manually save the current Energy Map and the Average Map in PNG and TIFF formats."""
+        if not self.is_mcc and len(self.sync.all_energies) > 1:
+            _check_average_map_roi(self.sync, self.ctx)
         from matplotlib.colors import LogNorm, Normalize
         cmap = 'viridis' if self.sync.use_color else 'gray'
         if self.is_mcc:
@@ -2095,14 +2265,15 @@ class DashboardRow:
         p_low, p_high = self.sync.contrast_percentiles
 
         # Export Energy Map
-        base_name_en = f"{self.ctx['scan_name']}_{self.name}_{self.rep_e:.2f}eV"
-        path_en_png = get_safe_save_path(target_dir, f"{base_name_en}.png")
+        base_name = _image_export_base(self.ctx['scan_name'], self.name, self.sync, self.ctx)
+        base_name_en = f"{base_name}_{self.rep_e:.2f}eV"
+        path_en_png = _image_export_path(target_dir, f"{base_name_en}.png", suffix)
         if not path_en_png:
             print(f"    ! Export cancelled for {base_name_en}", flush=True)
             return
         base_png_no_ext, _ = os.path.splitext(path_en_png)
         path_en_tif = f"{base_png_no_ext}.tiff"
-        if os.path.exists(path_en_tif):
+        if suffix is None and os.path.exists(path_en_tif):
             path_en_tif = get_safe_save_path(target_dir, f"{os.path.basename(base_png_no_ext)}.tiff")
         
         data_en = m_rep[tm]
@@ -2124,10 +2295,16 @@ class DashboardRow:
         x_en_tm = self.ctx['x_coords'][:len(m_rep)][tm]
         y_en_tm = self.ctx['y_coords'][:len(m_rep)][tm]
         as_scatter = self.ctx.get('as_scatter_plot', False)
-        if as_scatter:
-            s_en = compute_optimal_scatter_size(ax_en, x_en_tm, y_en_tm, point_scale=self.sync.point_size_scale)
+        marker, marker_scale = _legacy_grid_scatter_marker(self.ctx.get('path_pack', {}), x_en_tm, y_en_tm)
+        image_en = _plot_legacy_grid_image(
+            ax_en, self.ctx.get('path_pack', {}), x_en_tm, y_en_tm, m_rep[tm], cmap, norm
+        )
+        if image_en is not None:
+            pass
+        elif as_scatter:
+            s_en = compute_optimal_scatter_size(ax_en, x_en_tm, y_en_tm, point_scale=self.sync.point_size_scale * marker_scale)
             ax_en.scatter(x_en_tm, y_en_tm, c=m_rep[tm], s=s_en,
-                          cmap=cmap, norm=norm, marker='s', edgecolors='none', rasterized=True)
+                          cmap=cmap, norm=norm, marker=marker, edgecolors='none', rasterized=True)
         else:
             try:
                 tri_en = get_masked_triangulation(x_en_tm, y_en_tm)
@@ -2138,9 +2315,9 @@ class DashboardRow:
                     ax_en.tripcolor(x_en_tm, y_en_tm, m_rep[tm], 
                                      shading='gouraud', edgecolors='none', rasterized=True, cmap=cmap, norm=norm)
             except Exception:
-                s_en = compute_optimal_scatter_size(ax_en, x_en_tm, y_en_tm, point_scale=self.sync.point_size_scale)
+                s_en = compute_optimal_scatter_size(ax_en, x_en_tm, y_en_tm, point_scale=self.sync.point_size_scale * marker_scale)
                 ax_en.scatter(x_en_tm, y_en_tm, c=m_rep[tm], s=s_en,
-                              cmap=cmap, norm=norm, marker='s', edgecolors='none', rasterized=True)
+                              cmap=cmap, norm=norm, marker=marker, edgecolors='none', rasterized=True)
         det_id = int(self.name.replace('sdd','')) if 'sdd' in self.name else None
         title_name = (get_sdd_label(det_id, self.ctx) if det_id else 
                      (MCC_NAMES.get(int(self.name.replace('mcc','')), self.name) if self.is_mcc else self.name))
@@ -2155,14 +2332,14 @@ class DashboardRow:
         # Export Average Map only for multi-energy stacks (redundant for single-energy maps)
         if len(self.sync.all_energies) <= 1:
             return
-        base_name_avg = f"{self.ctx['scan_name']}_{self.name}_StackAverage"
-        path_avg_png = get_safe_save_path(target_dir, f"{base_name_avg}.png")
+        base_name_avg = f"{base_name}_StackAverage"
+        path_avg_png = _image_export_path(target_dir, f"{base_name_avg}.png", suffix)
         if not path_avg_png:
             print(f"    ! Export cancelled for {base_name_avg}", flush=True)
             return
         base_avg_no_ext, _ = os.path.splitext(path_avg_png)
         path_avg_tif = f"{base_avg_no_ext}.tiff"
-        if os.path.exists(path_avg_tif):
+        if suffix is None and os.path.exists(path_avg_tif):
             path_avg_tif = get_safe_save_path(target_dir, f"{os.path.basename(base_avg_no_ext)}.tiff")
         
         m_avg = _average_map(self.ctx, self.name, len(self.sync.all_energies))
@@ -2182,10 +2359,16 @@ class DashboardRow:
         ax_avg = fig_avg.add_subplot(111)
         x_avg_tm = self.ctx['x_coords'][:len(m_avg)][tm]
         y_avg_tm = self.ctx['y_coords'][:len(m_avg)][tm]
-        if as_scatter:
-            s_avg = compute_optimal_scatter_size(ax_avg, x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale)
+        marker, marker_scale = _legacy_grid_scatter_marker(self.ctx.get('path_pack', {}), x_avg_tm, y_avg_tm)
+        image_avg = _plot_legacy_grid_image(
+            ax_avg, self.ctx.get('path_pack', {}), x_avg_tm, y_avg_tm, m_avg[tm], cmap, norm
+        )
+        if image_avg is not None:
+            pass
+        elif as_scatter:
+            s_avg = compute_optimal_scatter_size(ax_avg, x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale * marker_scale)
             ax_avg.scatter(x_avg_tm, y_avg_tm, c=m_avg[tm], s=s_avg,
-                           cmap=cmap, norm=norm, marker='s', edgecolors='none', rasterized=True)
+                           cmap=cmap, norm=norm, marker=marker, edgecolors='none', rasterized=True)
         else:
             try:
                 tri_avg = get_masked_triangulation(x_avg_tm, y_avg_tm)
@@ -2196,9 +2379,9 @@ class DashboardRow:
                     ax_avg.tripcolor(x_avg_tm, y_avg_tm, m_avg[tm], 
                                      shading='gouraud', edgecolors='none', rasterized=True, cmap=cmap, norm=norm)
             except Exception:
-                s_avg = compute_optimal_scatter_size(ax_avg, x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale)
+                s_avg = compute_optimal_scatter_size(ax_avg, x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale * marker_scale)
                 ax_avg.scatter(x_avg_tm, y_avg_tm, c=m_avg[tm], s=s_avg,
-                               cmap=cmap, norm=norm, marker='s', edgecolors='none', rasterized=True)
+                               cmap=cmap, norm=norm, marker=marker, edgecolors='none', rasterized=True)
         ax_avg.set_aspect('equal'); ax_avg.axis('off')
         fig_avg.savefig(path_avg_png, bbox_inches='tight', pad_inches=0, transparent=True, metadata={'Description': f"{title_name} - Stack Average"})
         try:
@@ -2209,11 +2392,11 @@ class DashboardRow:
 
         # Export Histogram Figure
         try:
-            self.export_histogram_figure(target_dir=target_dir)
+            self.export_histogram_figure(target_dir=target_dir, suffix=suffix)
         except Exception as e:
             print(f"    ! Warning saving Histogram for {self.name}: {e}", flush=True)
 
-    def export_histogram_figure(self, target_dir=None):
+    def export_histogram_figure(self, target_dir=None, suffix=None):
         """Export the histogram figure for this detector as a high-resolution PNG."""
         if target_dir is None:
             target_dir = os.path.join(self.ctx['save_dir'], "Images")
@@ -2349,8 +2532,9 @@ class DashboardRow:
         ax.grid(True, linestyle=':', alpha=0.6)
         fig_hist.tight_layout()
 
-        hist_base = f"{self.ctx['scan_name']}_{self.name}_Histogram"
-        path_hist_png = get_safe_save_path(target_dir, f"{hist_base}.png")
+        base_name = _image_export_base(self.ctx['scan_name'], self.name, self.sync, self.ctx)
+        hist_base = f"{base_name}_Histogram"
+        path_hist_png = _image_export_path(target_dir, f"{hist_base}.png", suffix)
         if path_hist_png:
             fig_hist.savefig(path_hist_png, bbox_inches='tight', dpi=150)
             print(f"    -> [SAVE] Histogram ({title_name}): {path_hist_png}", flush=True)
@@ -2415,12 +2599,18 @@ class DashboardRow:
             )
             
         as_scatter = self.ctx.get('as_scatter_plot', False)
-        if as_scatter:
-            s_en = compute_optimal_scatter_size(self.ax[0], x_rep_tm, y_rep_tm, point_scale=self.sync.point_size_scale)
+        marker, marker_scale = _legacy_grid_scatter_marker(self.ctx.get('path_pack', {}), x_rep_tm, y_rep_tm)
+        self.sc_en = _plot_legacy_grid_image(
+            self.ax[0], self.ctx.get('path_pack', {}), x_rep_tm, y_rep_tm, m_rep_plot, cmap
+        )
+        if self.sc_en is not None:
+            pass
+        elif as_scatter:
+            s_en = compute_optimal_scatter_size(self.ax[0], x_rep_tm, y_rep_tm, point_scale=self.sync.point_size_scale * marker_scale)
             self.sc_en = self.ax[0].scatter(x_rep_tm, y_rep_tm,
-                                            c=m_rep_plot, s=s_en, cmap=cmap, marker='s', edgecolors='none', rasterized=True)
+                                            c=m_rep_plot, s=s_en, cmap=cmap, marker=marker, edgecolors='none', rasterized=True)
             self.scatter_size_updaters.append(attach_dynamic_scatter_resizer(
-                self.ax[0], self.sc_en, x_rep_tm, y_rep_tm, lambda: self.sync.point_size_scale
+                self.ax[0], self.sc_en, x_rep_tm, y_rep_tm, lambda: self.sync.point_size_scale * marker_scale
             ))
         else:
             tri_en = get_masked_triangulation(x_rep_tm, y_rep_tm)
@@ -2432,11 +2622,11 @@ class DashboardRow:
                     self.sc_en = self.ax[0].tripcolor(x_rep_tm, y_rep_tm, m_rep_plot,
                                                 shading='gouraud', edgecolors='none', rasterized=True, cmap=cmap)
                 except Exception:
-                    s_en = compute_optimal_scatter_size(self.ax[0], x_rep_tm, y_rep_tm, point_scale=self.sync.point_size_scale)
+                    s_en = compute_optimal_scatter_size(self.ax[0], x_rep_tm, y_rep_tm, point_scale=self.sync.point_size_scale * marker_scale)
                     self.sc_en = self.ax[0].scatter(x_rep_tm, y_rep_tm,
-                                                    c=m_rep_plot, s=s_en, cmap=cmap, marker='s', edgecolors='none', rasterized=True)
+                                                    c=m_rep_plot, s=s_en, cmap=cmap, marker=marker, edgecolors='none', rasterized=True)
                     self.scatter_size_updaters.append(attach_dynamic_scatter_resizer(
-                        self.ax[0], self.sc_en, x_rep_tm, y_rep_tm, lambda: self.sync.point_size_scale
+                        self.ax[0], self.sc_en, x_rep_tm, y_rep_tm, lambda: self.sync.point_size_scale * marker_scale
                     ))
         plt.colorbar(self.sc_en, ax=self.ax[0]); self.ax[0].set_aspect('equal')
         
@@ -2460,6 +2650,7 @@ class DashboardRow:
             m_avg_plot = m_avg[tm]
             x_avg_tm = self.ctx['x_coords'][:len(m_avg)][tm]
             y_avg_tm = self.ctx['y_coords'][:len(m_avg)][tm]
+            avg_marker, avg_marker_scale = _legacy_grid_scatter_marker(self.ctx.get('path_pack', {}), x_avg_tm, y_avg_tm)
             if self.sync.use_deconv and not self.is_mcc:
                 m_avg_plot = apply_deconvolution_to_map(
                     x_avg_tm,
@@ -2470,12 +2661,17 @@ class DashboardRow:
                     self.sync.deconv_type
                 )
                 
-            if as_scatter:
-                s_avg = compute_optimal_scatter_size(self.ax[1], x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale)
+            self.sc_avg = _plot_legacy_grid_image(
+                self.ax[1], self.ctx.get('path_pack', {}), x_avg_tm, y_avg_tm, m_avg_plot, cmap
+            )
+            if self.sc_avg is not None:
+                pass
+            elif as_scatter:
+                s_avg = compute_optimal_scatter_size(self.ax[1], x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale * avg_marker_scale)
                 self.sc_avg = self.ax[1].scatter(x_avg_tm, y_avg_tm,
-                                                 c=m_avg_plot, s=s_avg, cmap=cmap, marker='s', edgecolors='none', rasterized=True)
+                                                 c=m_avg_plot, s=s_avg, cmap=cmap, marker=avg_marker, edgecolors='none', rasterized=True)
                 self.scatter_size_updaters.append(attach_dynamic_scatter_resizer(
-                    self.ax[1], self.sc_avg, x_avg_tm, y_avg_tm, lambda: self.sync.point_size_scale
+                    self.ax[1], self.sc_avg, x_avg_tm, y_avg_tm, lambda: self.sync.point_size_scale * avg_marker_scale
                 ))
             else:
                 tri_avg = get_masked_triangulation(x_avg_tm, y_avg_tm)
@@ -2487,11 +2683,11 @@ class DashboardRow:
                         self.sc_avg = self.ax[1].tripcolor(x_avg_tm, y_avg_tm, m_avg_plot,
                                                      shading='gouraud', edgecolors='none', rasterized=True, cmap=cmap)
                     except Exception:
-                        s_avg = compute_optimal_scatter_size(self.ax[1], x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale)
+                        s_avg = compute_optimal_scatter_size(self.ax[1], x_avg_tm, y_avg_tm, point_scale=self.sync.point_size_scale * avg_marker_scale)
                         self.sc_avg = self.ax[1].scatter(x_avg_tm, y_avg_tm,
-                                                         c=m_avg_plot, s=s_avg, cmap=cmap, marker='s', edgecolors='none', rasterized=True)
+                                                         c=m_avg_plot, s=s_avg, cmap=cmap, marker=avg_marker, edgecolors='none', rasterized=True)
                         self.scatter_size_updaters.append(attach_dynamic_scatter_resizer(
-                            self.ax[1], self.sc_avg, x_avg_tm, y_avg_tm, lambda: self.sync.point_size_scale
+                            self.ax[1], self.sc_avg, x_avg_tm, y_avg_tm, lambda: self.sync.point_size_scale * avg_marker_scale
                         ))
             plt.colorbar(self.sc_avg, ax=self.ax[1]); self.ax[1].set_aspect('equal')
             
@@ -2509,7 +2705,8 @@ class DashboardRow:
             self.sc_avg = None
         
         p_rect = plt.Rectangle((self.current_roi[0], self.current_roi[2]), self.current_roi[1]-self.current_roi[0], 
-                             self.current_roi[3]-self.current_roi[2], lw=1.5, ec='r', fc='none', ls='--', zorder=100)
+                             self.current_roi[3]-self.current_roi[2], lw=3, ec='r', fc='none', ls='--',
+                             zorder=100, clip_on=False)
         self.ax[0].add_patch(p_rect); self.rect_patch = p_rect
         p_poly, = self.ax[0].plot([], [], 'r--', lw=1.5, zorder=101, visible=False)
         self.poly_line = p_poly
@@ -2545,7 +2742,7 @@ class DashboardRow:
             # Use identical layout to SDD maps so MCC maps perfectly match their size/position
             self.fig.subplots_adjust(**sub_adj)
             try:
-                mplcursors.cursor(self.sc_en, hover=True)
+                mplcursors.cursor(self.sc_en, hover=True).connect("add", _mark_hover_annotation)
             except Exception:
                 pass
             self.fig.canvas.mpl_connect('button_press_event', _on_dashboard_click)
@@ -2601,8 +2798,9 @@ class DashboardRow:
         self.fig.subplots_adjust(**sub_adj)
         # Pixel intensity distribution (histogram + average/SD/median) of the displayed SDD map
         self.update_histogram()
-        mplcursors.cursor(self.sc_en, hover=True)
+        mplcursors.cursor(self.sc_en, hover=True).connect("add", _mark_hover_annotation)
         cur_xrf = mplcursors.cursor(self.line_spec, hover=True)
+        cur_xrf.connect("add", _mark_hover_annotation)
         @cur_xrf.connect("add")
         def _on_xrf_hover(sel):
             sel.annotation.set_text(f"Energy: {sel.target[0]:.1f} eV\nPFY Counts: {sel.target[1]:.2f}")
@@ -2622,6 +2820,7 @@ class SummaryDashboard:
         self.sync, self.ctx = sync_obj, context
         self.image_export_panel = widgets.VBox([])
         self.pca_export_panel = widgets.VBox([])
+        self.xanes_export_panel = widgets.VBox([])
         self.fig, self.ax = None, []
         self.btn_theme = None
         self.det_lines_raw = {}
@@ -2638,6 +2837,46 @@ class SummaryDashboard:
         self.current_roi = sync_obj.current_roi
         self.current_poly = sync_obj.current_poly
         self.mode = sync_obj.mode
+
+    def _spectrum_legend(self, axis, extra_axis=None):
+        from textwrap import fill
+
+        lines, labels = axis.get_legend_handles_labels()
+        if extra_axis is not None:
+            extra_lines, extra_labels = extra_axis.get_legend_handles_labels()
+            lines += extra_lines
+            labels += extra_labels
+        if lines:
+            axis.legend(
+                lines, [fill(label, width=38) for label in labels],
+                fontsize='xx-small', loc='upper right',
+            )
+
+    def _reserve_legend_space(self):
+        renderer = self.fig.canvas.get_renderer()
+        for axis in self.ax.flat:
+            legend = axis.get_legend()
+            if legend is None:
+                continue
+            legend_box = legend.get_window_extent(renderer)
+            data_fraction = (legend_box.y0 - axis.bbox.y0 - 4) / axis.bbox.height
+            if data_fraction <= 0:
+                raise ValueError("The XANES plot is too short to fit its legend.")
+            for data_axis in axis._twinned_axes.get_siblings(axis):
+                values = [
+                    np.asarray(line.get_ydata(), dtype=float)
+                    for line in data_axis.get_lines() if line.get_visible()
+                ]
+                if not values:
+                    continue
+                finite = np.concatenate(values)
+                finite = finite[np.isfinite(finite)]
+                if not finite.size:
+                    continue
+                bottom, top = data_axis.get_ylim()
+                required_top = bottom + (finite.max() - bottom) / data_fraction
+                if required_top > top:
+                    data_axis.set_ylim(bottom, required_top)
 
     def on_slider_change(self, val):
         new_idx = int(val)
@@ -2712,7 +2951,7 @@ class SummaryDashboard:
                 if hasattr(self, 'ax') and self.ax is not None and len(self.ax) > 0:
                     try:
                         ax_raw = self.ax[0, 0] if (hasattr(self.ax, 'ndim') and self.ax.ndim == 2) else self.ax[0]
-                        ax_raw.legend(fontsize='xx-small')
+                        self._spectrum_legend(ax_raw)
                     except Exception: pass
 
         # 2. Update MCC Lines (Mean)
@@ -2781,7 +3020,7 @@ class SummaryDashboard:
                         if hasattr(self, 'ax') and self.ax is not None and len(self.ax) > 0:
                             try:
                                 ax_norm = self.ax[1, 0] if (hasattr(self.ax, 'ndim') and self.ax.ndim == 2) else self.ax[1]
-                                ax_norm.legend(fontsize='xx-small')
+                                self._spectrum_legend(ax_norm)
                             except Exception: pass
             except Exception as e:
                 print(f"  [Summary] Error in Norm Avg: {e}")
@@ -2806,10 +3045,8 @@ class SummaryDashboard:
                 i0_src += f" (Energy Shift: {self.sync.i0_energy_shift:+.2f} eV)"
             
             s_name = (self.sync.user_metadata.get('Name') if self.sync.user_metadata else None) or self.ctx.get('sample_name') or self.ctx.get('scan_name')
-            mcc_ch_names = [MCC_NAMES.get(c, f"mcc{c}").split(" (")[0] for c in (self.ctx['mcc_channels'] or [])]
-            mcc_title_str = " and ".join(mcc_ch_names) if mcc_ch_names else "MCC"
-            title_sdd = format_norm_title("Normalized Fluorescence Spectra", s_name, roi_label)
-            title_mcc = format_norm_title(f"Normalized {mcc_title_str} Spectra", s_name, None)
+            title_sdd = format_norm_title("Normalized Fluorescence\nSpectra", s_name, roi_label)
+            title_mcc = format_norm_title("Normalized Scalar Spectra", s_name)
             try:
                 # Handle both 1D and 2D axis arrays
                 if self.ax.ndim == 2 and self.ax.shape == (2, 2):
@@ -2885,6 +3122,8 @@ class SummaryDashboard:
                     epad_bot = abs(eymax) * 0.05
                     self.ax_norm_ext.set_ylim(eymin - epad_bot if eymin < 0 else 0.0, eymax + epad_top if eymax > 0 else 1.2)
         
+        if autoscale_y:
+            self._reserve_legend_space()
         self.fig.canvas.draw_idle()
 
     def edit_metadata_call(self, event=None):
@@ -2906,7 +3145,94 @@ class SummaryDashboard:
             return self.edit_metadata_call()
         return {}
 
-    def save_summary_csv(self, event):
+    def xanes_roi_string(self):
+        if self.sync.use_sdd_calib:
+            return f"{self.sync.energy_roi[0]:.1f}-{self.sync.energy_roi[1]:.1f}eV"
+        roi_ch = self.ctx.get('channel_roi', (0, 255))
+        return f"Ch{roi_ch[0]}-{roi_ch[1]}"
+
+    def default_xanes_filename(self):
+        mode_str = "Poly" if self.mode == 'poly' else "Rect"
+        sample = (self.sync.user_metadata.get('Name') if self.sync.user_metadata else None) or self.ctx.get('sample_name')
+        if not sample or str(sample).strip() in ('N/A', 'None', '', 'Sample'):
+            sample = resolve_sample_name(self.ctx.get('save_dir'), scan_name=self.ctx.get('scan_name'))
+        base = build_scan_filename_base(self.ctx['scan_name'], sample)
+        return f"{base}_{mode_str}_{self.xanes_roi_string()}_summary.csv"
+
+    def request_xanes_export(self, event=None):
+        if HAS_GUI:
+            return self.save_summary_csv(event)
+
+        filename = widgets.Text(
+            value=self.default_xanes_filename(), description="Filename:",
+            layout=widgets.Layout(width="95%"), style={"description_width": "initial"},
+        )
+        status = widgets.HTML()
+        save_button = widgets.Button(description="Save CSV", button_style="success")
+        overwrite_button = widgets.Button(description="Overwrite CSV", button_style="danger")
+        cancel_button = widgets.Button(description="Cancel")
+
+        def destination():
+            name = filename.value.strip()
+            if not name or name in ('.', '..') or os.path.basename(name) != name or '/' in name or '\\' in name:
+                raise ValueError("Enter a filename, without a folder path.")
+            if not name.lower().endswith('.csv'):
+                name += '.csv'
+            return os.path.abspath(os.path.join(self.ctx['save_dir'], name))
+
+        def update_destination(change=None):
+            try:
+                path = destination()
+                exists = os.path.exists(path)
+                status.value = (f"<b style='color:#a60;'>File already exists. Change the filename or choose Overwrite CSV:</b> "
+                                f"<code>{escape(path)}</code>" if exists else
+                                f"<b>Save to:</b> <code>{escape(path)}</code>")
+                save_button.disabled = exists
+                overwrite_button.layout.display = '' if exists else 'none'
+            except ValueError as error:
+                status.value = f"<b style='color:red;'>{escape(str(error))}</b>"
+                save_button.disabled = True
+                overwrite_button.layout.display = 'none'
+
+        def on_save(button):
+            try:
+                path = destination()
+            except ValueError as error:
+                status.value = f"<b style='color:red;'>{escape(str(error))}</b>"
+                return
+            save_button.disabled = True
+            overwrite_button.disabled = True
+            try:
+                saved = self.save_summary_csv(None, output_path=path, overwrite=button is overwrite_button)
+                if saved:
+                    self.xanes_export_panel.children = (
+                        widgets.HTML(f"<b style='color:green;'>XANES CSV saved:</b> <code>{escape(saved)}</code>"),
+                    )
+                else:
+                    error = self.sync.status_widget.value if self.sync.status_widget else "See notebook output."
+                    update_destination()
+                    status.value = f"<b style='color:red;'>Export failed: {escape(error)}</b><br>{status.value}"
+            finally:
+                overwrite_button.disabled = False
+
+        def on_cancel(button):
+            self.xanes_export_panel.children = (widgets.HTML("XANES export cancelled. No file saved."),)
+            if self.sync.status_widget:
+                self.sync.status_widget.value = "XANES export cancelled. No file saved."
+
+        filename.observe(update_destination, names='value')
+        save_button.on_click(on_save)
+        overwrite_button.on_click(on_save)
+        cancel_button.on_click(on_cancel)
+        update_destination()
+        self.xanes_export_panel.children = (widgets.VBox([
+            widgets.HTML("<b>Save XANES spectra</b><br>Edit the filename before saving."),
+            filename, status, widgets.HBox([save_button, overwrite_button, cancel_button]),
+        ], layout=widgets.Layout(border="1px solid #ccc", padding="10px")),)
+        if self.sync.status_widget:
+            self.sync.status_widget.value = "Choose a filename for the XANES CSV below."
+
+    def save_summary_csv(self, event, output_path=None, overwrite=False):
         console_log("\n[BUTTON CLICK] 'Save XANES Spectra' clicked!")
         try:
             roi, poly, mode = self.current_roi, self.current_poly, self.mode
@@ -2996,19 +3322,13 @@ class SummaryDashboard:
                 else:
                     normalized_mcc[mcc_key] = np.zeros(len(self.sync.all_energies))
 
-            if self.sync.use_sdd_calib:
-                roi_str = f"{self.sync.energy_roi[0]:.1f}-{self.sync.energy_roi[1]:.1f}eV"
-            else:
-                roi_ch = self.ctx.get('channel_roi', (0, 255))
-                roi_str = f"Ch{roi_ch[0]}-{roi_ch[1]}"
             mode_str = "Poly" if mode=='poly' else "Rect"
-            sample_for_name = (self.sync.user_metadata.get('Name') if self.sync.user_metadata else None) or self.ctx.get('sample_name')
-            if not sample_for_name or str(sample_for_name).strip() in ('N/A', 'None', '', 'Sample'):
-                sample_for_name = resolve_sample_name(self.ctx.get('save_dir'), scan_name=self.ctx.get('scan_name'))
-            base_filename = build_scan_filename_base(self.ctx['scan_name'], sample_for_name)
-            default_name = f"{base_filename}_{mode_str}_{roi_str}_summary.csv"
+            roi_str = self.xanes_roi_string()
+            default_name = self.default_xanes_filename()
             
-            if event is not None:
+            if output_path is not None:
+                save_path = output_path
+            elif event is not None:
                 os.makedirs(self.ctx['save_dir'], exist_ok=True)
                 console_log(f"  Calling safe_filedialog_call: default={default_name}")
                 func_save = getattr(filedialog, 'asksaveasfilename', 'asksaveasfilename') if filedialog else 'asksaveasfilename'
@@ -3025,8 +3345,9 @@ class SummaryDashboard:
                 save_path = get_safe_save_path(self.ctx['save_dir'], default_name)
             
             if not save_path:
-                save_path = get_safe_save_path(self.ctx['save_dir'], default_name)
-                console_log(f"  [Fallback] Saving directly to safe path: {save_path}")
+                if self.sync.status_widget:
+                    self.sync.status_widget.value = "XANES export cancelled. No file saved."
+                return None
             
             if save_path:
                 os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
@@ -3232,22 +3553,25 @@ class SummaryDashboard:
                         row_data.append("1.000000" if np.isfinite(i0_safe[i]) else "nan")
                     rows.append(",".join(row_data))
                 console_log(f"  Writing {len(rows)} rows to CSV...")
-                save_csv_idl(save_path, rows)
+                save_csv_idl(save_path, rows, exclusive=output_path is not None and not overwrite)
                 try:
                     from analyze_sgm_bsky_data import save_last_dir
                     save_last_dir(os.path.dirname(os.path.abspath(save_path)))
                 except Exception:
                     pass
                 if self.sync.status_widget:
-                    self.sync.status_widget.value = f"✓ XANES CSV SAVED: {os.path.basename(save_path)}"
-                print(f"\n=======================================================\n✓ [SUCCESS] XANES spectra saved to:\n  {save_path}\n=======================================================\n", flush=True)
+                    self.sync.status_widget.value = f"✓ XANES CSV SAVED: {os.path.abspath(save_path)}"
+                print(f"\n=======================================================\n[SUCCESS] XANES spectra saved to:\n  {save_path}\n=======================================================\n", flush=True)
                 root_msg = get_tk_root()
                 if root_msg:
                     root_msg.attributes("-topmost", True)
                 safe_messagebox_showinfo("Save Successful", f"Exported {mode_str} XANES spectra to:\n{save_path}", parent=root_msg)
                 console_log("  Save summary CSV complete!")
+                return os.path.abspath(save_path)
         except Exception as e:
             console_log(f"[ERROR] Exception in save_summary_csv: {e}")
+            if self.sync.status_widget:
+                self.sync.status_widget.value = f"XANES CSV export failed: {e}"
             import traceback
             traceback.print_exc(file=sys.stderr)
             try:
@@ -3273,11 +3597,10 @@ class SummaryDashboard:
                          for k in self.ctx['path_pack']['sdd_files'][det].keys():
                              if abs(k - energy) < 0.001:
                                  p = self.ctx['path_pack']['sdd_files'][det][k]; break
-                    if not p or not os.path.exists(p): continue
+                    if not p or not sdd_source_exists(p): continue
                     try:
-                        d1d = np.fromfile(p, dtype=np.uint32)
-                        num_s = min(len(d1d) // 256, self.ctx['x_coords'].size)
-                        s2d = d1d[:num_s * 256].reshape((num_s, 256))
+                        s2d = read_sdd_source(p)[:self.ctx['x_coords'].size]
+                        num_s = len(s2d)
                         if self.ctx['roll_shift'] != 0: s2d = np.roll(s2d, shift=self.ctx['roll_shift'], axis=0)
                         m = get_dynamic_mask(self.ctx['x_coords'][:num_s], self.ctx['y_coords'][:num_s], self.ctx['x_trim'], self.ctx['y_trim'], roi=roi, poly=poly if mode=='poly' else None)
                         if np.any(m): consolidated_specs[det] += np.sum(s2d[m], axis=0)
@@ -3528,7 +3851,8 @@ class SummaryDashboard:
                 return
             btn_save.disabled = True
             try:
-                if self.save_all_images(output_dir=output_dir):
+                result = self.save_all_images(output_dir=output_dir)
+                if result is None or result:
                     self.image_export_panel.children = ()
                 else:
                     status.value = "<b style='color:red;'>Export failed. See the export status and notebook output.</b>"
@@ -3553,6 +3877,8 @@ class SummaryDashboard:
         console_log("\n[BUTTON CLICK] 'Save All Images' clicked!")
         try:
             total = len(self.sync.dashboards)
+            if len(self.sync.all_energies) > 1 and any(not d.name.startswith('mcc') for d in self.sync.dashboards):
+                _check_average_map_roi(self.sync, self.ctx)
             if output_dir is not None:
                 if not str(output_dir).strip():
                     raise ValueError("Enter an image export folder.")
@@ -3565,6 +3891,47 @@ class SummaryDashboard:
                 target_dir = resolve_preprocessed_save_dir(target_dir)
             os.makedirs(target_dir, exist_ok=True)
             save_dir_abs = os.path.abspath(target_dir)
+
+            filenames = [
+                filename
+                for d in self.sync.dashboards
+                for filename in _image_export_names(
+                    self.ctx['scan_name'], d.name, d.rep_e, len(self.sync.all_energies) > 1,
+                    self.sync, self.ctx
+                )
+            ]
+            def conflicts(suffix):
+                return any(os.path.exists(_image_export_path(target_dir, name, suffix))
+                           for name in filenames)
+
+            suffix = ""
+            if conflicts(suffix):
+                if HAS_GUI:
+                    suffix = show_custom_dialog(
+                        "Files Exist",
+                        "Some images in this set already exist.\n\n"
+                        "Enter a suffix to append to all image names, leave blank to overwrite "
+                        "the set, or cancel to save nothing.",
+                        dialog_type="askstring"
+                    )
+                    if suffix is None:
+                        if self.sync.status_widget:
+                            self.sync.status_widget.value = "Image export cancelled. No files written."
+                        return None
+                    suffix = suffix.strip()
+                    if '/' in suffix or '\\' in suffix:
+                        raise ValueError("The image suffix cannot contain path separators.")
+                else:
+                    suffix = "_1"
+                if suffix:
+                    requested_suffix = suffix
+                    counter = 1
+                    while conflicts(suffix):
+                        suffix = f"{requested_suffix}_{counter}" if HAS_GUI else f"_{counter + 1}"
+                        counter += 1
+                    if suffix != requested_suffix:
+                        console_log(f"  Image suffix already in use; using {suffix!r} for the whole set.")
+                console_log(f"  Image export suffix for the whole set: {suffix!r}")
 
             # 2. Update Status via Widget (Safe for Jupyter)
             if self.sync.status_widget:
@@ -3584,7 +3951,7 @@ class SummaryDashboard:
                 
                 console_log(f"  {msg}")
                 try:
-                    d.export_images(output_dir=target_dir)
+                    d.export_images(output_dir=target_dir, suffix=suffix)
                 except Exception as e:
                     console_log(f"    ! Error exporting {d.name}: {e}")
                     failures.append(f"{d.name}: {e}")
@@ -3629,12 +3996,15 @@ class SummaryDashboard:
         try:
             if normalize is None:
                 if HAS_GUI and tk is not None and messagebox is not None:
+                    root = get_tk_root()
+                    if root is not None:
+                        root.attributes("-topmost", True)
                     normalize = messagebox.askyesnocancel(
                         "PCA/CA Export Data",
                         "Choose the data to export:\n\nYes: I0-normalized XANES (I / I0)\n"
                         "No: Raw XANES (I, without I0 division)\nCancel: Do not export\n\n"
                         "This does not change the dashboard's normalization.",
-                        parent=get_tk_root(), default='yes',
+                        parent=root, default='yes',
                     )
                     if normalize is None:
                         if self.sync.status_widget:
@@ -3786,10 +4156,8 @@ class SummaryDashboard:
             chk_y = 0.60
             chk_h = 0.24
         else:
-            # Each plot is reduced by 30% to fit comfortably on screen
             is_ext_i0 = (self.ctx.get('ext_i0_values') is not None and "Internal" not in self.ctx.get('i0_source', ''))
-            self.fig, self.ax = plt.subplots(rows, cols, figsize=(8.9, 13.4), squeeze=False, num=fig_id)
-            self.fig.subplots_adjust(hspace=0.38, wspace=0.30 if is_ext_i0 else 0.25, bottom=0.15, top=0.92, left=0.08, right=0.91 if is_ext_i0 else 0.95)
+            self.fig, self.ax = plt.subplots(rows, cols, figsize=(7.476, 11.256), squeeze=False, num=fig_id, clear=True)
             btn_y = 0.015
             btn_h = 0.04
             chk_y = 0.06
@@ -3801,6 +4169,7 @@ class SummaryDashboard:
             ax_norm_mcc = self.ax[1, 1]
             
             fmt = 'o-' if self.ctx.get('show_markers', True) else '-'
+            ext_fmt = 'b.-' if self.ctx.get('show_markers', True) else 'b-'
             
             const_offset_dashboard = self.ctx.get('i0_const_offset', 0.0)
             const_op = self.ctx.get('i0_const_op', 'Add')
@@ -3821,7 +4190,8 @@ class SummaryDashboard:
             self.selected_avg_line_raw, = ax_raw_sdd.plot(self.ctx['calibrated_energies'], self.ctx['avg_dependence'], 'r--', lw=2, label='Selected Average')
             s_name = (self.sync.user_metadata.get('Name') if self.sync.user_metadata else None) or self.ctx.get('sample_name') or self.ctx.get('scan_name')
             title_raw_sdd = format_norm_title("Raw Fluorescence Spectra", s_name)
-            ax_raw_sdd.set_title(title_raw_sdd, fontsize=8.5, pad=5); ax_raw_sdd.legend(fontsize='xx-small')
+            ax_raw_sdd.set_title(title_raw_sdd, fontsize=8.5, pad=5)
+            self._spectrum_legend(ax_raw_sdd)
             ax_raw_sdd.set_xlabel("Energy (eV)"); ax_raw_sdd.set_ylabel("Raw Counts")
 
             # 2. Plot Raw MCC
@@ -3841,7 +4211,7 @@ class SummaryDashboard:
                         ext_lbl = f"Raw External I0 ({const_offset:+.4g})"
                 else:
                     ext_lbl = "Raw External I0"
-                l_ext, = self.ax_raw_ext.plot(self.ctx['calibrated_energies'], self.ctx['ext_i0_values'], 'b.-', lw=1.5, label=ext_lbl)
+                l_ext, = self.ax_raw_ext.plot(self.ctx['calibrated_energies'], self.ctx['ext_i0_values'], ext_fmt, lw=1.5, label=ext_lbl)
                 self.ext_i0_line_raw = l_ext
                 self.ax_raw_ext.set_ylabel("Raw External I0 (Counts)", color='b', fontsize=8.5)
                 self.ax_raw_ext.tick_params(axis='y', labelcolor='b', labelsize=8)
@@ -3879,21 +4249,17 @@ class SummaryDashboard:
                     l, = ax_raw_mcc.plot(self.ctx['calibrated_energies'], data, m_fmt, label=lbl)
                     self.mcc_lines_raw[ch] = l
 
-            mcc_ch_names = [MCC_NAMES.get(c, f"mcc{c}").split(" (")[0] for c in (self.ctx['mcc_channels'] or [])]
-            mcc_title_str = " and ".join(mcc_ch_names) if mcc_ch_names else "MCC"
-            title_raw_mcc = format_norm_title(f"Raw {mcc_title_str} Spectra", s_name)
+            title_raw_mcc = format_norm_title("Raw Scalar Spectra", s_name)
             ax_raw_mcc.set_title(title_raw_mcc, fontsize=8.5, pad=5)
             ax_raw_mcc.set_xlabel("Energy (eV)")
             if is_ext_i0:
-                ax_raw_mcc.set_ylabel(f"Raw {mcc_title_str} (Counts)")
+                ax_raw_mcc.set_ylabel("Counts/Intensity")
                 ax_raw_mcc.relim()
                 ax_raw_mcc.autoscale_view(scalex=False, scaley=True)
-                lines1, labels1 = ax_raw_mcc.get_legend_handles_labels()
-                lines2, labels2 = self.ax_raw_ext.get_legend_handles_labels()
-                ax_raw_mcc.legend(lines1 + lines2, labels1 + labels2, fontsize='xx-small', loc='upper right')
+                self._spectrum_legend(ax_raw_mcc, self.ax_raw_ext)
             else:
                 ax_raw_mcc.set_ylabel("Counts/Intensity")
-                ax_raw_mcc.legend(fontsize='xx-small')
+                self._spectrum_legend(ax_raw_mcc)
 
             # 3. Plot Normalized Fluorescence
             if self.ctx.get('ext_i0_values') is not None:
@@ -3923,16 +4289,16 @@ class SummaryDashboard:
                 i0_src += f" (Energy Shift: {self.sync.i0_energy_shift:+.2f} eV)"
             
             roi_str = f"{self.sync.energy_roi[0]:.1f}-{self.sync.energy_roi[1]:.1f} eV" if self.sync.use_sdd_calib else f"Ch{self.sync.channel_roi[0]}-{self.sync.channel_roi[1]}"
-            title_norm_sdd = format_norm_title("Normalized Fluorescence Spectra", s_name, roi_str)
+            title_norm_sdd = format_norm_title("Normalized Fluorescence\nSpectra", s_name, roi_str)
             ax_norm_sdd.set_title(title_norm_sdd, fontsize=8.5, pad=5)
-            ax_norm_sdd.legend(fontsize='xx-small')
+            self._spectrum_legend(ax_norm_sdd)
             ax_norm_sdd.set_xlabel("Energy (eV)"); ax_norm_sdd.set_ylabel("Normalized Intensity")
 
             # 4. Plot Normalized MCC
             self.ax_norm_ext = None
             if is_ext_i0:
                 self.ax_norm_ext = ax_norm_mcc.twinx()
-                l_ext_norm, = self.ax_norm_ext.plot(self.ctx['calibrated_energies'], np.where(np.isfinite(i0_init), 1.0, np.nan), 'b.-', lw=1.5, label="Normalized External I0 (=1.0)")
+                l_ext_norm, = self.ax_norm_ext.plot(self.ctx['calibrated_energies'], np.where(np.isfinite(i0_init), 1.0, np.nan), ext_fmt, lw=1.5, label="Normalized External I0 (=1.0)")
                 self.ext_i0_line_norm = l_ext_norm
                 self.ax_norm_ext.set_ylabel("Normalized External I0", color='b', fontsize=8.5)
                 self.ax_norm_ext.tick_params(axis='y', labelcolor='b', labelsize=8)
@@ -3969,21 +4335,17 @@ class SummaryDashboard:
                         lbl = f"Normalized {base_label}"
                     l, = ax_norm_mcc.plot(self.ctx['calibrated_energies'], norm_mcc, m_fmt, label=lbl)
                     self.mcc_lines_norm[ch] = l
-            mcc_ch_names = [MCC_NAMES.get(c, f"mcc{c}").split(" (")[0] for c in (self.ctx['mcc_channels'] or [])]
-            mcc_title_str = " and ".join(mcc_ch_names) if mcc_ch_names else "MCC"
-            title_norm_mcc = format_norm_title(f"Normalized {mcc_title_str} Spectra", s_name, None)
+            title_norm_mcc = format_norm_title("Normalized Scalar Spectra", s_name)
             ax_norm_mcc.set_title(title_norm_mcc, fontsize=8.5, pad=5)
             ax_norm_mcc.set_xlabel("Energy (eV)")
             if is_ext_i0:
-                ax_norm_mcc.set_ylabel(f"Normalized {mcc_title_str}")
+                ax_norm_mcc.set_ylabel("Normalized Intensity")
                 ax_norm_mcc.relim()
                 ax_norm_mcc.autoscale_view(scalex=False, scaley=True)
-                lines1, labels1 = ax_norm_mcc.get_legend_handles_labels()
-                lines2, labels2 = self.ax_norm_ext.get_legend_handles_labels()
-                ax_norm_mcc.legend(lines1 + lines2, labels1 + labels2, fontsize='xx-small', loc='upper right')
+                self._spectrum_legend(ax_norm_mcc, self.ax_norm_ext)
             else:
                 ax_norm_mcc.set_ylabel("Normalized Intensity")
-                ax_norm_mcc.legend(fontsize='xx-small')
+                self._spectrum_legend(ax_norm_mcc)
             
             # Enable interactive hover tooltips for all XANES summary spectrum lines
             all_xanes_lines = []
@@ -4010,6 +4372,7 @@ class SummaryDashboard:
             if all_xanes_lines:
                 try:
                     self.cursor_xanes = mplcursors.cursor(all_xanes_lines, hover=True)
+                    self.cursor_xanes.connect("add", _mark_hover_annotation)
                     @self.cursor_xanes.connect("add")
                     def _on_xanes_hover(sel):
                         lbl = sel.artist.get_label()
@@ -4022,9 +4385,13 @@ class SummaryDashboard:
                 except Exception as _e_cur:
                     print(f"  [Warning] Unable to attach hover cursor to XANES spectra: {_e_cur}")
         
+        if not is_single_energy:
+            self.fig.tight_layout(rect=(0, 0.15, 1, 0.96), pad=1.2, h_pad=2.5, w_pad=3)
+            self._reserve_legend_space()
+
         # Bottom row buttons - Adjusted positions to avoid overlapping x-axis labels
         ax_chk = self.fig.add_axes([0.02, chk_y, 0.35, chk_h])
-        self.chk_meta = CheckButtons(ax_chk, ["Add Sample Specific Information to File Header"], [self.sync.full_metadata])
+        self.chk_meta = CheckButtons(ax_chk, ["Add Sample Specific Information\nto File Header"], [self.sync.full_metadata])
         for text in self.chk_meta.labels:
             text.set_fontsize(7)
         def toggle_meta(label):
@@ -4074,7 +4441,8 @@ class SummaryDashboard:
             # SDD Detector Selector for Averaging
             init_states = [(d in self.sync.selected_detectors) for d in available_dets]
             
-            ax_chk_sdd = self.fig.add_axes([0.50, chk_y, 0.45, chk_h])
+            sdd_check_height = max(chk_h, 0.16 * (len(available_dets) + 1) / self.fig.get_figheight())
+            ax_chk_sdd = self.fig.add_axes([0.50, chk_y, 0.45, sdd_check_height])
             self.chk_sdd = CheckButtons(ax_chk_sdd, [f"Average {d}" for d in available_dets], init_states)
             for text in self.chk_sdd.labels:
                 text.set_fontsize(7)
@@ -4119,6 +4487,7 @@ class SummaryDashboard:
             pass
 
 def read_csv_with_comments(filepath):
+    """Read delimited data and comment column metadata, including UTF-8 BOM exports."""
     import re
     import pandas as pd
     
@@ -4126,7 +4495,7 @@ def read_csv_with_comments(filepath):
     first_data_line = None
     delimiter = ','
     
-    with open(filepath, 'r') as f:
+    with open(filepath, 'r', encoding='utf-8-sig') as f:
         for line in f:
             line_str = line.strip()
             if not line_str:
@@ -4355,18 +4724,26 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
         description="Scan:", layout=widgets.Layout(width="900px")
     )
     smooth = widgets.Checkbox(value=False, description="Smooth", indent=False)
-    window = widgets.IntText(value=11, description="Window:", continuous_update=False)
+    window = widgets.IntText(value=11, description="# of Points:", continuous_update=False)
     constant = widgets.Checkbox(value=False, description="Constant", indent=False)
-    operation = widgets.Dropdown(options=["Add", "Multiply", "Divide"], value="Add", description="Operation:")
+    operation = widgets.Dropdown(
+        options=["Add", "Multiply", "Divide"], value="Add", description="Operation:",
+    )
     constant_value = widgets.FloatText(value=0.0, description="Value:", continuous_update=False)
     shift_enabled = widgets.Checkbox(value=False, description="Energy shift", indent=False)
     shift_value = widgets.FloatText(value=0.0, description="Shift (eV):", continuous_update=False)
     od_enabled = widgets.Checkbox(value=False, description="Divide by OD", indent=False)
     od_compound = widgets.Text(value="BN", description="Compound:", continuous_update=False)
-    od_density = widgets.FloatText(value=2.1, description="Density:", continuous_update=False)
-    od_thickness = widgets.FloatText(value=0.1, description="Thickness:", continuous_update=False)
+    od_density = widgets.FloatText(
+        value=2.1, description="Density (g/cm³):", continuous_update=False,
+    )
+    od_thickness = widgets.FloatText(
+        value=0.1, description="Thickness (µm):", continuous_update=False,
+    )
     od_autoscale = widgets.Checkbox(value=True, description="Auto-scale OD", indent=False)
-    image = widgets.Image(format="png")
+    image = widgets.Image(
+        format="png", layout=widgets.Layout(width="560px", height="auto", max_width="100%"),
+    )
     status = widgets.HTML()
     apply_button = widgets.Button(description="Apply", button_style="success")
     cancel_button = widgets.Button(description="Cancel", button_style="")
@@ -4377,7 +4754,7 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
         apply_button.disabled = True
         try:
             if smooth.value and (window.value < 3 or window.value % 2 == 0):
-                raise ValueError("Smoothing window must be odd and at least 3.")
+                raise ValueError("Smoothing point count must be odd and at least 3.")
             if constant.value and operation.value in ("Multiply", "Divide") and constant_value.value == 0:
                 raise ValueError("The multiplication or division constant must be nonzero.")
             if constant.value and not np.isfinite(constant_value.value):
@@ -4400,7 +4777,7 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
                 if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
                     raise ValueError(f"{name}: I0 energies and intensities must be finite.")
                 if smooth.value and window.value > len(y):
-                    raise ValueError(f"{name}: smoothing window cannot exceed {len(y)} points.")
+                    raise ValueError(f"{name}: smoothing point count cannot exceed {len(y)} points.")
                 processed = compute_modified_i0(x, y, **settings)
                 if smooth.value and not any(desc.startswith("Smoothed w=") for desc in processed[2]):
                     raise ValueError(f"{name}: smoothing calculation failed.")
@@ -4409,7 +4786,7 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
                 if not np.all(np.isfinite(processed[0])):
                     raise ValueError(f"{name}: the modified I0 contains non-finite values.")
                 calculated.append(processed)
-            current_label, current_x, current_y = curves[curve_selector.value]
+            _, current_x, current_y = curves[curve_selector.value]
             y_proc, od_vals, descriptions, extra = calculated[curve_selector.value]
             shifted = allow_energy_shift and shift_enabled.value and shift_value.value != 0.0
             fig = Figure(figsize=(7, 5.5 if od_vals is not None else 4))
@@ -4428,13 +4805,22 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
             if descriptions:
                 ax.plot(current_x + (shift_value.value if shifted else 0.0), y_proc,
                         color="blue", label="Modified I0")
-            ax.set_ylabel(current_label)
+            ax.set_ylabel("Counts")
             ax.set_title("I0 preview" + (": " + ", ".join(descriptions) if descriptions else ""))
             ax.grid(True, linestyle="--", alpha=0.4)
             ax.legend()
+            for preview_ax in fig.axes:
+                preview_ax.tick_params(colors="black", labelsize=11, width=1.5)
+                preview_ax.xaxis.label.set_color("black")
+                preview_ax.yaxis.label.set_color("black")
+                preview_ax.xaxis.label.set_fontsize(12)
+                preview_ax.yaxis.label.set_fontsize(12)
+                for spine in preview_ax.spines.values():
+                    spine.set_color("black")
+                    spine.set_linewidth(1.8)
             fig.tight_layout()
             buf = io.BytesIO()
-            fig.savefig(buf, format="png", dpi=100)
+            fig.savefig(buf, format="png", dpi=200)
             image.value = buf.getvalue()
             state["result"] = (
                 y_proc, extra, constant_value.value if constant.value else 0.0,
@@ -4465,6 +4851,11 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
                 od_compound, od_density, od_thickness, od_autoscale]
     if allow_energy_shift:
         controls.extend([shift_enabled, shift_value])
+    for control in controls:
+        control.layout = widgets.Layout(
+            width="125px" if isinstance(control, widgets.Checkbox) else "70px",
+            margin="0", flex="0 0 auto",
+        )
     if len(curves) > 1:
         controls.append(curve_selector)
     for control in controls:
@@ -4474,11 +4865,40 @@ def _i0_preview_widget(x_sorted, y_sorted, label_name, allow_energy_shift, on_fi
     ]
     if len(curves) > 1:
         rows.append(curve_selector)
-    rows.extend([widgets.HBox([smooth, window]), widgets.HBox([constant, operation, constant_value])])
+    control_rows = [[smooth, window], [constant, operation, constant_value]]
     if allow_energy_shift:
-        rows.append(widgets.HBox([shift_enabled, shift_value]))
+        control_rows.append([shift_enabled, shift_value])
+    control_rows.append([od_enabled, od_compound, od_density, od_thickness, od_autoscale])
+
+    def labeled_control(control):
+        if isinstance(control, widgets.Checkbox):
+            return control
+        label_width = 84 if control in (window, operation, shift_value, od_compound) else 110
+        label = widgets.Label(
+            control.description,
+            layout=widgets.Layout(
+                width=f"{label_width}px", margin="0", flex="0 0 auto",
+                display="flex", justify_content="flex-start",
+            ),
+        )
+        control.tooltip = control.description
+        control.description = ""
+        return widgets.HBox(
+            [label, control],
+            layout=widgets.Layout(
+                width=f"calc({label_width}px + {control.layout.width} + 4px)",
+                flex="0 0 auto", align_items="center", grid_gap="4px",
+            ),
+        )
+
+    rows.extend(
+        widgets.HBox(
+            [labeled_control(control) for control in row],
+            layout=widgets.Layout(flex_flow="row nowrap", align_items="center", grid_gap="4px"),
+        )
+        for row in control_rows
+    )
     rows.extend([
-        widgets.HBox([od_enabled, od_compound, od_density, od_thickness, od_autoscale]),
         image, status, widgets.HBox([apply_button, cancel_button])
     ])
     update_preview()
@@ -4887,10 +5307,10 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                 save_dir = os.getcwd()
         scan_name = path_pack.get('scan_name', 'sdd_stack')
         sample_name = path_pack.get('sample_name')
-        if not sample_name or sample_name == 'N/A':
+        if (not sample_name or sample_name == 'N/A') and not path_pack.get('legacy_format'):
             h5_ref = path_pack.get('h5_file_path') or path_pack.get('h5_dir')
             sample_name = resolve_sample_name(h5_ref, scan_name=scan_name)
-        if not sample_name or sample_name == 'N/A':
+        if (not sample_name or sample_name == 'N/A') and not path_pack.get('legacy_format'):
             sample_name = extract_sample_name(scan_name) or scan_name
         
         # Override alignment params if present in path_pack (e.g. from interactive_roll_align)
@@ -4954,7 +5374,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                 detected_element = fit_res['element']
                 detected_edge = fit_res['edge']
                 path_pack['auto_element_roi_info'] = fit_res
-        elif element is None:
+        elif element is None and len(all_energies) > 1 and not path_pack.get('legacy_format'):
             # Detect element for UI label if filename contains it
             detected_element, detected_edge = elem_roi_utils.infer_scan_element_and_edge(path_pack)
 
@@ -5031,13 +5451,12 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         for e_idx, energy in enumerate(all_energies):
             for det_name in detector_names:
                 p = path_pack['sdd_files'][det_name].get(energy)
-                if not p or not os.path.exists(p):
+                if not p or not sdd_source_exists(p):
                     print(f"  [Warning] Missing {det_name} data at {energy} eV.")
                     summary_data[det_name].append(np.nan); continue
                 try:
-                    d1d = np.fromfile(p, dtype=np.uint32)
-                    num_s = min(len(d1d) // 256, x_coords.size)
-                    s2d = d1d[:num_s * 256].reshape((num_s, 256))
+                    s2d = read_sdd_source(p)[:x_coords.size]
+                    num_s = len(s2d)
                     if roll_shift != 0: s2d = np.roll(s2d, shift=roll_shift, axis=0)
                     if xrf_roi is not None and calib_data:
                         ch1_d, ch2_d = sdd_calib.get_calibrated_bounds(xrf_roi[0], xrf_roi[1], det_name, calib_data)
@@ -5266,7 +5685,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
                     if notebook:
                         raise
                     safe_messagebox_showerror("Error", f"Failed to load external I0: {e}")
-        elif use_internal:
+        elif use_internal and not path_pack.get('legacy_format'):
             try:
                 # Extract mcc1 values from mcc_data, mcc_maps, or path_pack['mcc_data']
                 mcc1_vals = None
@@ -5427,6 +5846,9 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             except Exception as e:
                 print(f"Error previewing internal I0: {type(e).__name__}: {e}")
                 traceback.print_exc()
+        elif use_internal and path_pack.get('legacy_format'):
+            i0_source = "None (Raw Only)"
+            print("  [I0] Legacy embedded I0 is not yet available for normalization; showing raw signals.")
 
         # Save selection to path_pack for downstream modules (e.g. save_pymca_stack_h5, PCA, clustering)
         if ext_i0_values is not None and np.any(~np.isfinite(ext_i0_values) | (ext_i0_values == 0)):
@@ -5470,6 +5892,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             'n_sigma': n_sigma,
             'as_scatter_plot': as_scatter_plot
         }
+        context['_average_map_roi'] = _image_roi_state(sync, context)
 
         for det in detector_names:
             row = DashboardRow(det, sync, context)
@@ -5514,15 +5937,20 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         ipfy_chk.observe(on_ipfy_change, names='value')
 
         # Export / Save Buttons for reliable one-click export in Jupyter notebooks
-        btn_save_xanes = widgets.Button(description="💾 Save XANES (CSV)", button_style='warning', tooltip='Export active ROI XANES spectra CSV')
-        btn_save_xrd = widgets.Button(description="💾 Save XRF (CSV)", button_style='info', tooltip='Export active ROI Consolidated XRF/XRD spectra CSV')
-        btn_save_imgs = widgets.Button(description="🖼️ Save All Images", button_style='primary', tooltip='Export all detector energy maps, average maps (PNG/TIFF), and standalone histograms')
-        btn_save_pm4d = widgets.Button(description="📦 Save 4D XRF (PyMca)", button_style='', tooltip='Save 4D HDF5 stack for elemental analysis in PyMca')
-        btn_save_pm3d = widgets.Button(description="📊 Save 3D XANES (PCA)", button_style='', tooltip='Choose raw or I0-normalized XANES for the PCA/CA HDF5 export')
+        btn_save_xanes = widgets.Button(description="💾 Save XANES (CSV)", button_style='warning', tooltip='Export active ROI XANES spectra CSV',
+                                       layout=widgets.Layout(width='220px', flex='0 0 auto'))
+        btn_save_xrd = widgets.Button(description="💾 Save XRF (CSV)", button_style='info', tooltip='Export active ROI Consolidated XRF/XRD spectra CSV',
+                                     layout=widgets.Layout(width='220px', flex='0 0 auto'))
+        btn_save_imgs = widgets.Button(description="🖼️ Save All Images", button_style='primary', tooltip='Export all detector energy maps, average maps (PNG/TIFF), and standalone histograms',
+                                      layout=widgets.Layout(width='220px', flex='0 0 auto'))
+        btn_save_pm4d = widgets.Button(description="📦 Save 4D XRF (PyMca)", button_style='success', tooltip='Save 4D HDF5 stack for elemental analysis in PyMca',
+                                      layout=widgets.Layout(width='220px', flex='0 0 auto'))
+        btn_save_pm3d = widgets.Button(description="📊 Save 3D XANES (PCA)", button_style='info', tooltip='Choose raw or I0-normalized XANES for the PCA/CA HDF5 export',
+                                      layout=widgets.Layout(width='220px', flex='0 0 auto'))
 
         def _on_save_xanes(b):
             if sync.summary_dash:
-                sync.summary_dash.save_summary_csv(None)
+                sync.summary_dash.request_xanes_export(b)
         btn_save_xanes.on_click(_on_save_xanes)
 
         def _on_save_xrd(b):
@@ -5547,12 +5975,19 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
 
         single_map_notebook = notebook and len(all_energies) == 1
         top_controls = [sync.status_widget, btn_refresh]
-        export_buttons = [btn_save_xrd, btn_save_imgs, btn_save_pm4d]
+        export_buttons = [btn_save_xrd, btn_save_imgs]
+        stack_buttons = [btn_save_pm4d]
         export_panels = [summary.image_export_panel]
         view_buttons = []
         if notebook:
-            roi_button = widgets.Button(description='Switch to Polygon' if sync.mode == 'rect' else 'Switch to Rectangle')
-            color_button = widgets.Button(description='Switch to Gray' if sync.use_color else 'Switch to Color')
+            roi_button = widgets.Button(
+                description='Switch to Polygon' if sync.mode == 'rect' else 'Switch to Rectangle',
+                layout=widgets.Layout(width='220px', flex='0 0 auto'),
+            )
+            color_button = widgets.Button(
+                description='Switch to Gray' if sync.use_color else 'Switch to Color',
+                layout=widgets.Layout(width='220px', flex='0 0 auto'),
+            )
 
             def on_roi_mode_click(button):
                 summary.toggle_selection_mode(None)
@@ -5567,16 +6002,29 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             view_buttons = [roi_button, color_button]
         if not single_map_notebook:
             top_controls.append(ipfy_chk)
-            export_buttons = [btn_save_xanes, *export_buttons, btn_save_pm3d]
+            export_buttons = [btn_save_xanes, *export_buttons]
+            stack_buttons.insert(0, btn_save_pm3d)
+            export_panels.append(summary.xanes_export_panel)
             export_panels.append(summary.pca_export_panel)
 
         top_controls_row = widgets.HBox(top_controls, layout=widgets.Layout(align_items='center', flex_flow='row wrap'))
         save_controls_row = widgets.HBox(
-            [widgets.HTML("<b style='margin-right: 6px; color: #222;'>Export:</b>"), *export_buttons, *view_buttons],
-            layout=widgets.Layout(margin='6px 0 4px 0', align_items='center', flex_flow='row wrap'),
+            [widgets.HTML(
+                "<b style='color: #222;'>Export:</b>",
+                layout=widgets.Layout(width='60px', flex='0 0 auto', margin='0'),
+            ), *export_buttons],
+            layout=widgets.Layout(margin='6px 0 4px 0', align_items='center', flex_flow='row nowrap'),
         )
+        stack_controls_row = widgets.HBox(
+            stack_buttons, layout=widgets.Layout(align_items='center', flex_flow='row nowrap', padding='0 0 0 60px'),
+        )
+        export_rows = [save_controls_row, stack_controls_row]
+        if view_buttons:
+            export_rows.append(widgets.HBox(
+                view_buttons, layout=widgets.Layout(align_items='center', flex_flow='row nowrap', padding='0 0 0 60px'),
+            ))
         controls = widgets.VBox([top_controls_row])
-        export_controls = widgets.VBox([save_controls_row, *export_panels])
+        export_controls = widgets.VBox([*export_rows, *export_panels])
 
         # 9. Decoupled & Synced Energy Sliders
         all_energy_sliders = []
@@ -5709,23 +6157,47 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             widgets.Checkbox(value=sync.i0_calib_enabled, description='Enable I0 Shift', indent=False),
             widgets.FloatText(value=sync.i0_energy_shift, description='I0 Shift (eV):', layout=widgets.Layout(width='180px')),
             widgets.Label("|", layout=widgets.Layout(width='20px')),
-            widgets.Checkbox(value=sync.use_sdd_calib, description='Enable  SDD Energy Calibration (run_calibration() script must have been run in order for this to take effect)', indent=False, tooltip='Sync ROIs by Energy instead of Channels'),
+            widgets.Checkbox(value=sync.use_sdd_calib, description='Enable  SDD Energy Calibration (run_calibration() script must have been run in order for this to take effect)', indent=False, tooltip='Sync ROIs by Energy instead of Channels', disabled=bool(path_pack.get('legacy_format'))),
         ])
-        # Auto-Fit ROI Button and Status Label
-        btn_elem_name = f"Auto-Fit {sync.detected_element or 'Element'} ROI"
+        # Element emission line selection and Gaussian fit
+        line_options = [(f"{symbol.capitalize()}-{edge} ({energy:.1f} eV)", (symbol, edge))
+                        for (symbol, edge), energy in sorted(
+                            elem_roi_utils.ELEMENT_EMISSION_LINES.items(), key=lambda item: item[1])]
+        initial_line = ((sync.detected_element.upper(), sync.detected_edge)
+                        if sync.detected_element and sync.detected_edge else None)
+        if initial_line not in [value for _, value in line_options]:
+            initial_line = None
+        element_line = widgets.Dropdown(
+            options=[("Select an emission line", None)] + line_options,
+            value=initial_line, description="Element:",
+            tooltip="Select the XRF emission line to fit for the displayed excitation energy.",
+            layout=widgets.Layout(width='250px'))
+        sigma_input = widgets.FloatText(
+            value=sync.n_sigma, description="ROI ±σ:",
+            tooltip="ROI half-width in fitted Gaussian standard deviations.",
+            layout=widgets.Layout(width='150px'))
+        fit_source = widgets.Dropdown(
+            options=[("All available SDDs", "combined")] + [(det, det) for det in detector_names],
+            value="combined", description="ROI source:",
+            tooltip="Choose which fit sets the shared ROI for all detector maps.",
+            layout=widgets.Layout(width='220px'), style={'description_width': 'initial'})
         btn_fit_element = widgets.Button(
-            description=btn_elem_name, 
+            description="Fit Gaussian ROI",
             button_style='info', 
-            tooltip="Automatically fit Gaussian peak to element emission line for active pixels/map area", 
+            tooltip="Fit the selected line using the displayed energy and selected map area.",
+            disabled=bool(path_pack.get('legacy_format')),
             layout=widgets.Layout(width='180px')
         )
         sync.btn_fit_element = btn_fit_element
+        fit_image = widgets.Image(format="png", layout=widgets.Layout(display='none', max_width='900px'))
+        sync.element_fit_image = fit_image
         
         initial_fit_info = path_pack.get('auto_element_roi_info')
         init_lbl_val = ""
         if initial_fit_info and 'fit_details' in initial_fit_info:
             f = initial_fit_info['fit_details']
-            init_lbl_val = f"Peak: {f['peak_center_ev']:.1f} eV | FWHM: {f['fwhm_ev']:.1f} eV (+/- {sync.n_sigma:.1f} sigma)"
+            fit_status = "Gaussian" if f.get('fit_success') else "Fallback; Gaussian failed"
+            init_lbl_val = f"{fit_status}: {f['peak_center_ev']:.1f} eV | FWHM: {f['fwhm_ev']:.1f} eV (+/- {sync.n_sigma:.1f} sigma)"
         elif sync.detected_element:
             init_lbl_val = f"Element: {sync.detected_element}" + (f" ({sync.detected_edge}-edge)" if sync.detected_edge else "")
             
@@ -5736,9 +6208,15 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             widgets.Label("Spectral ROI Limits:", layout=widgets.Layout(width='200px')),
             roi_start_input,
             roi_end_input,
+        ])
+        element_hbox = widgets.HBox([
+            widgets.Label("XRF Element Fit:", layout=widgets.Layout(width='200px')),
+            element_line,
+            sigma_input,
+            fit_source,
             btn_fit_element,
             auto_roi_lbl,
-        ])
+        ], layout=widgets.Layout(flex_flow='row wrap'))
         deconv_hbox = widgets.HBox([
             widgets.Label("Deconvolution (Live):", layout=widgets.Layout(width='200px')),
             widgets.Checkbox(value=sync.use_deconv, description='Enable Deconv', indent=False),
@@ -5753,6 +6231,8 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             point_size_hbox,
             calib_hbox,
             roi_hbox,
+            element_hbox,
+            fit_image,
             deconv_hbox,
         ])
         if single_map_notebook:
@@ -5767,16 +6247,68 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
         def on_fit_element_clicked(b):
             b.disabled = True
             try:
-                res = sync.refit_element_roi()
-                if res and 'fit_details' in res:
-                    f = res['fit_details']
-                    auto_roi_lbl.value = f"Peak: {f['peak_center_ev']:.1f} eV | FWHM: {f['fwhm_ev']:.1f} eV (+/- {sync.n_sigma:.1f} sigma)"
+                if element_line.value is None:
+                    sync.status_widget.value = "[Auto-ROI Warning] Select an XRF emission line first."
+                    return
+                symbol, edge = element_line.value
+                fit_image.layout.display = 'none'
+                res = sync.refit_element_roi(symbol.capitalize(), edge, sigma_input.value, fit_source.value)
+                preview = sync.element_fit_previews
+                if preview:
+                    sources = preview['sources']
+                    fig = Figure(figsize=(9, 3.1 * ((len(sources) + 1) // 2)))
+                    FigureCanvasAgg(fig)
+                    axes = np.asarray(fig.subplots((len(sources) + 1) // 2, 2, squeeze=False)).ravel()
+                    for ax, (source, item) in zip(axes, sources.items()):
+                        counts, fit = item['counts'], item['fit']
+                        if counts is not None:
+                            ax.plot(preview['energy'], counts, label="Calibrated spectrum")
+                        if fit is not None and fit['fit_success']:
+                            ax.plot(preview['energy'], elem_roi_utils.gaussian_with_baseline(
+                                preview['energy'], fit['baseline'], fit['amplitude'],
+                                fit['peak_center_ev'], fit['sigma_ev']), label="Gaussian + baseline")
+                            detail = f"{fit['peak_center_ev']:.1f} eV, FWHM {fit['fwhm_ev']:.1f} eV"
+                        else:
+                            detail = f"Fit failed: {item['error']}"
+                        ax.axvline(preview['theory'], color='gray', linestyle=':', label="Reference emission")
+                        if res is not None:
+                            ax.axvspan(*sync.energy_roi, color='orange', alpha=0.2, label="Shared ROI")
+                        title = "Combined SDDs" if source == "combined" else source.upper()
+                        if source == fit_source.value:
+                            title += " (ROI source)"
+                        ax.set_title(f"{title}: {detail}", fontsize='small')
+                        ax.set_xlabel("XRF emission energy (eV)")
+                        ax.set_ylabel("Summed counts")
+                        ax.legend(fontsize='x-small')
+                    for ax in axes[len(sources):]:
+                        ax.set_visible(False)
+                    fig.suptitle(f"{symbol.capitalize()}-{edge} at {sync.all_energies[sync.energy_idx]:.2f} eV excitation"
+                                 "\nRefit after changing the image energy or map selection", fontsize='medium')
+                    fig.tight_layout()
+                    buf = io.BytesIO()
+                    fig.savefig(buf, format='png', dpi=100)
+                    fit_image.value = buf.getvalue()
+                    fit_image.layout.display = ''
+                if res is None:
+                    auto_roi_lbl.value = "Fit failed; existing ROI retained."
+                    return
+                fit = res
+                auto_roi_lbl.value = (f"Peak: {fit['peak_center_ev']:.1f} eV | "
+                                      f"FWHM: {fit['fwhm_ev']:.1f} eV (+/- {sync.n_sigma:.1f} sigma)")
                 if sdd_cal_chk.value != sync.use_sdd_calib:
                     sdd_cal_chk.value = sync.use_sdd_calib
+                sync.status_widget.value = (f"[Auto-ROI] {symbol.capitalize()}-{edge}: "
+                                            f"{sync.energy_roi[0]:.1f}-{sync.energy_roi[1]:.1f} eV. "
+                                            "Click REFRESH for Average Map & Summary.")
             finally:
                 b.disabled = False
                 
         btn_fit_element.on_click(on_fit_element_clicked)
+        def on_element_line_changed(change):
+            fit_image.layout.display = 'none'
+            auto_roi_lbl.value = "Select Fit Gaussian ROI to update the maps."
+        element_line.observe(on_element_line_changed, names='value')
+        fit_source.observe(on_element_line_changed, names='value')
         
         i0_shift_chk.observe(lambda c: sync.broadcast_i0_calib(enabled=c['new']), names='value')
         i0_shift_val.observe(lambda c: sync.broadcast_i0_calib(shift=c['new']), names='value')
@@ -5840,7 +6372,7 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
             # Place summary dashboard first so it appears above the maps
             if sync.summary_dash and not single_map_notebook:
                 try: 
-                    sync.summary_dash.fig.canvas.layout.min_width = '890px'
+                    sync.summary_dash.fig.canvas.layout.min_width = '748px'
                     sync.summary_dash.fig.canvas.layout.max_width = '100%'
                     sync.summary_dash.fig.canvas.draw_idle()
                 except Exception:
@@ -6010,6 +6542,27 @@ def _plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 2
 
 def plot_sgm_bsky_data(path_pack, representative_energy=None, channel_roi=(0, 256), xrf_roi=None, auto_element_roi: bool = False, element=None, n_sigma: float = 2.0, roll_shift=0, as_scatter_plot: bool = False, map_roi=None, contrast=None, show_markers: bool = True, output_csv: bool = False, energy_shift=0.0, mcc_channels=None, mcc_to_map=None, x_trim=0.0, y_trim=0.0, save_images: bool = False, fixed_roi: bool = False, use_color: bool = True, use_full_metadata: bool = False, histogram_scope: str = 'full'):
     """Plot a scan; notebooks use inline I0 selection and preview on every OS."""
+    if path_pack and path_pack.get('legacy_format'):
+        if path_pack.get('scan_type') == 'line scan':
+            print("Error: This older SGM scan is a line scan, not a 2D image.", file=sys.stderr)
+            return None
+        if xrf_roi is not None or element is not None:
+            print("Error: Calibrated/element emission ROIs are not yet supported for older SGM dashboards; use channel_roi.", file=sys.stderr)
+            return None
+        print(f"  [Older SGM] Source: {path_pack.get('h5_file_path', 'N/A')}")
+        if path_pack.get('legacy_gridded'):
+            print("  [Older SGM] Rendering gridded data as a continuous image (imshow).")
+        else:
+            print("  [Older SGM] Raw measured positions; not the processed gridded .h5 image.")
+        if auto_element_roi:
+            print("  [Older SGM] Automatic element ROI is unavailable; using the selected channel ROI.")
+            auto_element_roi = False
+        if mcc_channels or mcc_to_map:
+            print("  [Older SGM] MCC channels are unavailable; showing SDD data only.")
+            mcc_channels, mcc_to_map = None, None
+        if not np.allclose(path_pack['legacy_emission_axis'], np.arange(256) * 10):
+            print("Error: This older SGM emission axis is not supported by the dashboard's channel controls.", file=sys.stderr)
+            return None
     notebook = getattr(get_ipython(), "kernel", None) is not None
     plot = _plot_sgm_bsky_data(
         path_pack, representative_energy, channel_roi, xrf_roi, auto_element_roi,

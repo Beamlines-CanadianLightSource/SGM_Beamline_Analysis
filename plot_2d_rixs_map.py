@@ -1,6 +1,7 @@
 import os
 import sys
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 from matplotlib.widgets import Button
@@ -78,11 +79,10 @@ def plot_incident_vs_emission_2d(
 
         for i, e in enumerate(energies):
             p = sdd_dict.get(e)
-            if p and os.path.exists(p):
-                d1d = np.fromfile(p, dtype=np.uint32)
-                num_s = len(d1d) // 256
+            if p and sdd_source_exists(p):
+                s2d = read_sdd_source(p)
+                num_s = len(s2d)
                 if num_s > 0:
-                    s2d = d1d[:num_s * 256].reshape((num_s, 256))
                     matrix[i, :] = np.sum(s2d, axis=0)
         matrices[det_name] = matrix
 
@@ -114,7 +114,9 @@ def plot_incident_vs_emission_2d(
                 gain = calib_data[det_name].get('gain', 1.0)
                 offset = calib_data[det_name].get('offset', 0.0)
 
-            if gain != 1.0 or offset != 0.0:
+            if data_pack.get('legacy_emission_axis') is not None:
+                emission_axis = data_pack['legacy_emission_axis']
+            elif gain != 1.0 or offset != 0.0:
                 emission_axis = sdd_calib.channel_to_energy(np.arange(256), gain, offset)
             else:
                 emission_axis = np.arange(256) * 10.0

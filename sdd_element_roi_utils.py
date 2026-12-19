@@ -8,6 +8,7 @@ for SGM Beamline SDD XRF Stacks and Maps.
 import os
 import re
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 from scipy.optimize import curve_fit
 import sdd_calibration_utils as sdd_calib
 
@@ -262,7 +263,7 @@ def fit_gaussian_xrf_roi(x_energy_ev, y_counts, theoretical_energy_ev,
     # Restrict to search window
     w_min = theoretical_energy_ev - search_half_window_ev
     w_max = theoretical_energy_ev + search_half_window_ev
-    mask = (x >= w_min) & (x <= w_max)
+    mask = (x >= w_min) & (x <= w_max) & np.isfinite(x) & np.isfinite(y)
     
     sub_x = x[mask]
     sub_y = y[mask]
@@ -279,6 +280,8 @@ def fit_gaussian_xrf_roi(x_energy_ev, y_counts, theoretical_energy_ev,
         'amplitude': 0.0,
         'baseline': 0.0,
         'fit_success': False,
+        'fit_method': 'default',
+        'failure_reason': 'Insufficient finite peak data',
     }
     
     if len(sub_x) < 5 or np.max(sub_y) <= 0:
@@ -289,6 +292,9 @@ def fit_gaussian_xrf_roi(x_energy_ev, y_counts, theoretical_energy_ev,
     mu_guess = float(sub_x[max_idx])
     y0_guess = float(np.min(sub_y))
     a_guess = float(np.max(sub_y) - y0_guess)
+    if a_guess <= 0:
+        fallback_res['failure_reason'] = 'No peak contrast in the search window'
+        return fallback_res
     sigma_guess = 38.0 # Typical SDD detector resolution (~90 eV FWHM)
 
     # Allow peak center to shift up to +-18 eV from theoretical to accommodate calibration drifts
@@ -297,6 +303,7 @@ def fit_gaussian_xrf_roi(x_energy_ev, y_counts, theoretical_energy_ev,
         [np.inf, np.inf, theoretical_energy_ev + 18.0, 120.0]
     )
 
+    mu_guess = float(np.clip(mu_guess, bounds[0][2], bounds[1][2]))
     try:
         popt, _ = curve_fit(
             gaussian_with_baseline, 
@@ -319,9 +326,11 @@ def fit_gaussian_xrf_roi(x_energy_ev, y_counts, theoretical_energy_ev,
             'fwhm_ev': round(float(fwhm_fit), 2),
             'amplitude': round(float(a_fit), 2),
             'baseline': round(float(y0_fit), 2),
-            'fit_success': True
+            'fit_success': True,
+            'fit_method': 'gaussian',
         }
-    except Exception:
+    except (ValueError, RuntimeError, FloatingPointError) as exc:
+        fallback_res['failure_reason'] = str(exc)
         # Fallback using numerical centroid and variance if non-linear fit did not converge
         try:
             y_clean = np.maximum(sub_y - np.min(sub_y), 0)
@@ -337,10 +346,12 @@ def fit_gaussian_xrf_roi(x_energy_ev, y_counts, theoretical_energy_ev,
                     'fwhm_ev': round(float(2.355 * sigma_num), 2),
                     'amplitude': float(np.max(y_clean)),
                     'baseline': float(np.min(sub_y)),
-                    'fit_success': True
+                    'fit_success': False,
+                    'fit_method': 'centroid',
+                    'failure_reason': str(exc),
                 }
-        except Exception:
-            pass
+        except (ValueError, FloatingPointError) as centroid_error:
+            fallback_res['failure_reason'] = str(centroid_error)
 
     return fallback_res
 
@@ -360,6 +371,11 @@ def auto_detect_and_fit_stack_roi(path_pack, representative_energy=None,
     # 1. Identify element and edge
     elem = element_override
     edge = edge_override
+    if elem and not re.fullmatch(r'[A-Za-z]{1,2}', str(elem).strip()):
+        parsed_elem, parsed_edge = extract_element_and_edge(elem)
+        if parsed_elem:
+            elem = parsed_elem
+            edge = edge or parsed_edge
     if not elem:
         elem, edge = infer_scan_element_and_edge(path_pack)
 
@@ -407,10 +423,10 @@ def auto_detect_and_fit_stack_roi(path_pack, representative_energy=None,
 
     for det in detector_names:
         p = path_pack['sdd_files'][det].get(representative_energy)
-        if not p or not os.path.exists(p) or det not in calib_data:
+        if not p or not sdd_source_exists(p) or det not in calib_data:
             continue
         try:
-            d1d = np.fromfile(p, dtype=np.uint32)
+            d1d = read_sdd_source(p).reshape(-1)
             num_s = min(len(d1d) // 256, x_coords.size)
             s2d = d1d[:num_s * 256].reshape((num_s, 256))
             roll_shift = path_pack.get('roll_shift', 0)
@@ -456,6 +472,9 @@ def auto_detect_and_fit_stack_roi(path_pack, representative_energy=None,
     if verbose:
         shift = fit_res['peak_center_ev'] - th_energy
         print(f"  [Auto Element ROI] Element: {elem} ({edge}-edge, theoretical: {th_energy:.1f} eV)")
+        if not fit_res['fit_success']:
+            print(f"  [Auto Element ROI] WARNING: Gaussian fit failed; using {fit_res['fit_method']} fallback "
+                  f"({fit_res.get('failure_reason', 'unknown reason')}).")
         print(f"  [Auto Element ROI] Fitted Peak: {fit_res['peak_center_ev']:.1f} eV (Calibration offset: {shift:+.1f} eV)")
         print(f"  [Auto Element ROI] Resolution: FWHM = {fit_res['fwhm_ev']:.1f} eV (sigma = {fit_res['sigma_ev']:.1f} eV)")
         print(f"  [Auto Element ROI] Selected ROI (+/- {n_sigma:.1f} sigma): {roi_min:.1f} - {roi_max:.1f} eV")

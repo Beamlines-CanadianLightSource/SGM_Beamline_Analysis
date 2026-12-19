@@ -2,6 +2,8 @@ import numpy as np
 import h5py
 import sys
 import os
+from scipy.sparse import csr_matrix
+import sdd_calibration_utils as sdd_calib
 try:
     import tkinter as tk
     from tkinter import messagebox, filedialog
@@ -11,12 +13,60 @@ except (ImportError, ModuleNotFoundError):
     filedialog = None
 from analyze_sgm_bsky_data import analyze_sgm_bsky_data, get_sdd_label
 from alignment_utils import safe_filedialog_call, format_num_val, HAS_GUI
+from save_pymca_stack_h5 import pymca_default_filename, validate_pymca_output_path
+
+
+def _xrf_rebinning(detectors, calibration, n_channels):
+    """Build count-conserving channel-overlap weights on a shared 10 eV grid."""
+    parameters = {}
+    for detector in detectors:
+        try:
+            gain = float(calibration[detector]['gain'])
+            offset = float(calibration[detector]['offset'])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Missing or invalid XRF calibration for {detector}") from exc
+        if (not np.isfinite(gain) or gain <= 0 or not np.isfinite(offset)
+                or (gain == 1.0 and offset == 0.0)):
+            raise ValueError(f"Invalid XRF calibration for {detector}: gain={gain}, offset={offset}")
+        parameters[detector] = (gain, offset)
+
+    step = 10.0
+    low = min(offset - gain / 2 for gain, offset in parameters.values())
+    high = max(offset + gain * (n_channels - 0.5) for gain, offset in parameters.values())
+    first = np.floor(low / step + 0.5) * step
+    n_bins = int(np.ceil((high - (first - step / 2)) / step))
+    edges = first - step / 2 + np.arange(n_bins + 1) * step
+    matrices = {}
+    for detector, (gain, offset) in parameters.items():
+        source_edges = offset + (np.arange(n_channels + 1) - 0.5) * gain
+        rows, columns, weights = [], [], []
+        for channel in range(n_channels):
+            start = max(0, np.searchsorted(edges, source_edges[channel], side='right') - 1)
+            stop = min(n_bins, np.searchsorted(edges, source_edges[channel + 1], side='left'))
+            for target in range(start, stop):
+                overlap = min(edges[target + 1], source_edges[channel + 1]) - max(edges[target], source_edges[channel])
+                if overlap > 0:
+                    rows.append(target)
+                    columns.append(channel)
+                    weights.append(overlap / gain)
+        matrices[detector] = csr_matrix((np.asarray(weights, dtype=np.float32), (rows, columns)),
+                                        shape=(n_bins, n_channels))
+    return first + np.arange(n_bins) * step, parameters, matrices
+
+
+def _accumulate_xrf(dataset, data):
+    for row in range(0, dataset.shape[0], 8):
+        rows = slice(row, row + 8)
+        dataset[rows] = dataset[rows] + data[rows]
+
 
 def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_roi=None, xrf_roi=None):
     """
     Converts an entire analyzed stack into a single 4D PyMca-compatible HDF5 file.
     
-    Structure: (n_energies, ny, nx, n_channels)
+    Structure: (ny, nx, n_energies, n_channels).
+    Calibrated XRF datasets use a shared energy grid; raw-channel datasets
+    are retained in separate groups.
     
     The 3D preview dataset (sdd_xanes_stack_3d) defaults to the full XRF range (0-255)
     to allow for total intensity visualization or broad elemental analysis.
@@ -30,6 +80,9 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
     if not path_pack or not path_pack.get('sdd_files'):
         print("Error: Could not retrieve data paths or no SDD files found.", file=sys.stderr)
         return
+    if path_pack.get('legacy_format'):
+        print("Error: Calibrated 4D PyMca export is not yet supported for older SGM files.", file=sys.stderr)
+        return
 
     # --- Determine the final save path ---
     final_save_path = output_path
@@ -38,7 +91,8 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
         initial_dir = path_pack.get('save_dir') if path_pack.get('save_dir') and path_pack.get('save_dir') != 'N/A' else (os.path.dirname(h5_src) if h5_src else os.getcwd())
         if initial_dir:
             os.makedirs(initial_dir, exist_ok=True)
-        initial_name = os.path.splitext(os.path.basename(h5_src))[0] + "_Elemental_PyMca.h5" if h5_src else "elemental_pymca.h5"
+        initial_name = (pymca_default_filename(h5_src, initial_dir, "_Elemental_PyMca.h5", "elemental")
+                        if h5_src else "elemental_pymca.h5")
         
         func = getattr(filedialog, 'asksaveasfilename', 'asksaveasfilename') if filedialog else 'asksaveasfilename'
         final_save_path = safe_filedialog_call(
@@ -61,6 +115,8 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
         if not final_save_path:
             print("    -> Save operation cancelled.")
             return
+
+    validate_pymca_output_path(final_save_path)
 
     # --- Extraction of Metadata ---
     x_raw = path_pack.get('x', np.array([]))
@@ -89,6 +145,20 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
     use_sdd_calib = path_pack.get('use_sdd_calib', False)
     energy_roi = path_pack.get('energy_roi', xrf_roi)
     sdd_calib_data = path_pack.get('sdd_calib_data', None)
+    if not sdd_calib_data:
+        sdd_calib_data = sdd_calib.load_calibration()
+    try:
+        xrf_energy_ev, xrf_calibration, rebin_matrices = _xrf_rebinning(
+            detector_names, sdd_calib_data, n_channels)
+        for detector in detector_names:
+            for energy in all_energies:
+                source = path_pack['sdd_files'][detector].get(energy)
+                if not source or not os.path.isfile(source):
+                    raise ValueError(f"Missing SDD data for {detector} at excitation energy {energy} eV")
+    except ValueError as exc:
+        print(f"Error creating calibrated XRF export: {exc}", file=sys.stderr)
+        return
+    n_xrf_bins = len(xrf_energy_ev)
     if energy_roi is not None:
         use_sdd_calib = True
         print(f"    -> SDD Calibration is ACTIVE for 3D XANES preview. Energy ROI (xrf_roi): {energy_roi}")
@@ -174,7 +244,7 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
         os.makedirs(os.path.dirname(os.path.abspath(final_save_path)), exist_ok=True)
         with h5py.File(final_save_path, 'w') as f:
             f.attrs['NX_class'] = 'NXroot'
-            f.attrs['default'] = 'entry/measurement'
+            f.attrs['default'] = 'entry'
             f.attrs['creator'] = 'save_pymca_4d_stack_h5.py'
             
             entry = f.create_group('entry')
@@ -206,7 +276,20 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
             xrf_meas.attrs['cols'] = int(nx)
             xrf_meas.create_dataset('y', data=y_axis)
             xrf_meas.create_dataset('x', data=x_axis)
-            xrf_meas.create_dataset('channels', data=chan_axis)
+            xrf_meas.create_dataset('channels', data=np.arange(n_xrf_bins, dtype=np.float32))
+            xrf_meas.create_dataset('xrf_energy', data=xrf_energy_ev / 1000).attrs['units'] = 'keV'
+            xrf_meas.create_dataset('calibration', data=[xrf_energy_ev[0] / 1000, 0.01, 0.0]).attrs['units'] = 'keV'
+
+            raw_xrf_meas = entry.create_group('raw_xrf_measurement')
+            raw_xrf_meas.attrs['NX_class'] = 'NXdata'
+            raw_xrf_meas.attrs['axes'] = ['y', 'x', 'channels']
+            raw_xrf_meas.attrs['signal'] = 'sdd_xrf_stack_3d'
+            raw_xrf_meas.attrs['y_indices'] = np.array([0], dtype=np.int32)
+            raw_xrf_meas.attrs['x_indices'] = np.array([1], dtype=np.int32)
+            raw_xrf_meas.attrs['channels_indices'] = np.array([2], dtype=np.int32)
+            raw_xrf_meas.create_dataset('y', data=y_axis)
+            raw_xrf_meas.create_dataset('x', data=x_axis)
+            raw_xrf_meas.create_dataset('channels', data=chan_axis)
 
             # --- 2. XANES 3D Measurement (Y, X, Energy) ---
             xanes_meas = entry.create_group('xanes_measurement')
@@ -265,11 +348,10 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
             meta_group.attrs['y_trim'] = y_trim
 
             # SDD Calibration metadata
-            use_calib = path_pack.get('use_sdd_calib', False)
-            meta_group.attrs['sdd_calibration_enabled'] = "Yes" if use_calib else "No"
-            if use_calib:
-                calib_d = path_pack.get('sdd_calib_data', {})
-                meta_calib = calib_d.get('_metadata', {}) if calib_d else {}
+            meta_group.attrs['sdd_calibration_enabled'] = "Yes" if use_sdd_calib else "No"
+            meta_group.attrs['xrf_spectra_calibrated'] = "Yes"
+            if sdd_calib_data:
+                meta_calib = sdd_calib_data.get('_metadata', {})
                 meta_group.attrs['sdd_calibration_file'] = "sdd_calibration.json"
                 meta_group.attrs['sdd_calibration_scan_used'] = str(meta_calib.get('scan_used', 'N/A'))
                 edges = meta_calib.get('edges_used', 'N/A')
@@ -278,6 +360,11 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
                 meta_group.attrs['sdd_calibration_edges_used'] = str(edges)
                 if 'last_updated' in meta_calib:
                     meta_group.attrs['sdd_calibration_date'] = str(meta_calib['last_updated'])
+            calibration_group = meta_group.create_group('sdd_xrf_calibration')
+            for detector, (gain, offset) in xrf_calibration.items():
+                detector_group = calibration_group.create_group(detector)
+                detector_group.attrs['gain_ev_per_channel'] = gain
+                detector_group.attrs['offset_ev'] = offset
 
             # Auto Element ROI metadata
             auto_roi_meta = path_pack.get('auto_element_roi_info')
@@ -333,25 +420,45 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
             full_meas.create_dataset('y', data=y_axis)
             full_meas.create_dataset('x', data=x_axis)
             full_meas.create_dataset('energy', data=final_energies)
-            full_meas.create_dataset('channels', data=chan_axis)
+            full_meas.create_dataset('channels', data=np.arange(n_xrf_bins, dtype=np.float32))
+            full_meas.create_dataset('xrf_energy', data=xrf_energy_ev / 1000).attrs['units'] = 'keV'
+            full_meas.create_dataset('calibration', data=[xrf_energy_ev[0] / 1000, 0.01, 0.0]).attrs['units'] = 'keV'
 
-            has_multiple = len(detector_names) > 1
+            raw_full_meas = entry.create_group('raw_full_4d_measurement')
+            raw_full_meas.attrs['NX_class'] = 'NXdata'
+            raw_full_meas.attrs['axes'] = ['y', 'x', 'energy', 'channels']
+            raw_full_meas.attrs['signal'] = 'sdd_sum_4d'
+            raw_full_meas.attrs['y_indices'] = np.array([0], dtype=np.int32)
+            raw_full_meas.attrs['x_indices'] = np.array([1], dtype=np.int32)
+            raw_full_meas.attrs['energy_indices'] = np.array([2], dtype=np.int32)
+            raw_full_meas.attrs['channels_indices'] = np.array([3], dtype=np.int32)
+            raw_full_meas.create_dataset('y', data=y_axis)
+            raw_full_meas.create_dataset('x', data=x_axis)
+            raw_full_meas.create_dataset('energy', data=final_energies)
+            raw_full_meas.create_dataset('channels', data=chan_axis)
 
             # Create Datasets
             # XRF 3D
-            xrf_dataset_3d = xrf_meas.create_dataset('sdd_xrf_stack_3d', (ny, nx, n_channels), 
+            xrf_dataset_3d = xrf_meas.create_dataset('sdd_xrf_stack_3d', (ny, nx, n_xrf_bins),
                                                      dtype=np.float32, compression="gzip")
             xrf_dataset_3d.attrs['interpretation'] = 'spectrum'
             xrf_dataset_3d.attrs['long_name'] = "XRF Stack (Energy Sum)"
 
             xrf_det_datasets_3d = {}
+            raw_xrf_det_datasets_3d = {}
+            raw_xrf_dataset_3d = raw_xrf_meas.create_dataset(
+                'sdd_xrf_stack_3d', (ny, nx, n_channels), dtype=np.float32, compression="gzip")
+            raw_xrf_dataset_3d.attrs['interpretation'] = 'spectrum'
             for det in detector_names:
-                ds = xrf_meas.create_dataset(det, (ny, nx, n_channels), dtype=np.float32, compression="gzip")
+                ds = xrf_meas.create_dataset(det, (ny, nx, n_xrf_bins), dtype=np.float32, compression="gzip")
                 ds.attrs['interpretation'] = 'spectrum'
                 det_lbl = get_sdd_label(det, path_pack)
                 ds.attrs['long_name'] = f"{det_lbl} XRF Stack (Energy Sum)"
                 ds.attrs['detector_position'] = str(det_lbl)
                 xrf_det_datasets_3d[det] = ds
+                raw_ds = raw_xrf_meas.create_dataset(det, (ny, nx, n_channels), dtype=np.float32, compression="gzip")
+                raw_ds.attrs['interpretation'] = 'spectrum'
+                raw_xrf_det_datasets_3d[det] = raw_ds
 
             # XANES 3D
             roi_ch = path_pack.get('channel_roi', (0, 255))
@@ -370,42 +477,42 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
                 xanes_det_datasets_3d[det] = ds
 
             # FULL 4D
-            if has_multiple:
-                sum_dataset_4d = full_meas.create_dataset('sdd_sum_4d', (ny, nx, num_energies, n_channels), 
-                                                          dtype=np.float32, compression="gzip")
-                sum_dataset_4d.attrs['interpretation'] = 'spectrum'
-                full_meas.attrs['signal'] = 'sdd_sum_4d'
-            else:
-                full_meas.attrs['signal'] = detector_names[0]
+            sum_dataset_4d = full_meas.create_dataset('sdd_sum_4d', (ny, nx, num_energies, n_xrf_bins),
+                                                      dtype=np.float32, compression="gzip")
+            sum_dataset_4d.attrs['interpretation'] = 'spectrum'
+            full_meas.attrs['signal'] = 'sdd_sum_4d'
+            raw_sum_dataset_4d = raw_full_meas.create_dataset(
+                'sdd_sum_4d', (ny, nx, num_energies, n_channels), dtype=np.float32, compression="gzip")
+            raw_sum_dataset_4d.attrs['interpretation'] = 'spectrum'
 
             det_datasets_4d = {}
+            raw_det_datasets_4d = {}
             for det in detector_names:
-                ds = full_meas.create_dataset(det, (ny, nx, num_energies, n_channels), 
+                ds = full_meas.create_dataset(det, (ny, nx, num_energies, n_xrf_bins),
                                               dtype=np.float32, compression="gzip")
                 ds.attrs['interpretation'] = 'spectrum'
                 det_datasets_4d[det] = ds
-
-            # In-memory accumulator for XRF 3D stack
-            xrf_sum_accum = np.zeros((ny, nx, n_channels), dtype=np.float32)
-            xrf_det_accum = {det: np.zeros((ny, nx, n_channels), dtype=np.float32) for det in detector_names}
+                raw_ds = raw_full_meas.create_dataset(det, (ny, nx, num_energies, n_channels),
+                                                     dtype=np.float32, compression="gzip")
+                raw_ds.attrs['interpretation'] = 'spectrum'
+                raw_det_datasets_4d[det] = raw_ds
 
             # Loop through energies to populate
             print(f"Building stacks (XRF 3D, XANES 3D, Full 4D Hypercube)...")
             
             for en_idx, energy in enumerate(all_energies):
                 norm_factor = i0_values[en_idx]
-                energy_sum_4d = np.zeros((ny, nx, n_channels), dtype=np.float32)
+                energy_sum_4d = np.zeros((ny, nx, n_xrf_bins), dtype=np.float32)
+                raw_energy_sum_4d = np.zeros((ny, nx, n_channels), dtype=np.float32)
                 xanes_preview_grid = np.zeros((ny, nx), dtype=np.float32)
                 
                 for det in detector_names:
                     sdd_path = path_pack['sdd_files'][det].get(energy)
-                    if not sdd_path or not os.path.exists(sdd_path):
-                        continue
-                    
-                    try:
+                    if sdd_path:
                         data_1d = np.fromfile(sdd_path, dtype=np.uint32)
                         limit = min(len(data_1d) // n_channels, len(ix))
-                        if limit == 0: continue
+                        if limit == 0:
+                            raise ValueError(f"No complete spectra for {det} at {energy} eV")
                         
                         spectra = data_1d[:limit*n_channels].reshape((limit, n_channels)).astype(np.float32)
                         
@@ -420,17 +527,15 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
                         if normalize:
                             grid_3d /= norm_factor
                         
-                        # Write to 4D individual detector (Energy is index 2)
-                        det_datasets_4d[det][:, :, en_idx, :] = grid_3d
-                        
-                        if has_multiple:
-                            energy_sum_4d += grid_3d
+                        raw_det_datasets_4d[det][:, :, en_idx, :] = grid_3d
+                        raw_energy_sum_4d += grid_3d
+                        calibrated = (rebin_matrices[det] @ grid_3d.reshape(-1, n_channels).T).T
+                        calibrated = calibrated.reshape(ny, nx, n_xrf_bins)
+                        det_datasets_4d[det][:, :, en_idx, :] = calibrated
+                        energy_sum_4d += calibrated
                             
                         # Calculate XANES 3D preview grid contribution for this detector
                         if use_sdd_calib and energy_roi is not None:
-                            import sdd_calibration_utils as sdd_calib
-                            if sdd_calib_data is None:
-                                sdd_calib_data = sdd_calib.load_calibration()
                             ch_start_det, ch_end_det = sdd_calib.get_calibrated_bounds(energy_roi[0], energy_roi[1], det, sdd_calib_data)
                             xanes_det_sum = np.sum(grid_3d[:, :, ch_start_det:ch_end_det], axis=2)
                         else:
@@ -443,34 +548,20 @@ def save_pymca_4d_stack_h5(path_pack, output_path=None, normalize=True, channel_
                         xanes_det_datasets_3d[det][:, :, en_idx] = xanes_det_sum
                         
                         # Accumulate detector-specific XRF
-                        xrf_det_accum[det] += grid_3d
-                        
-                    except Exception as e:
-                        print(f"Error at {energy} eV ({det}): {e}")
+                        _accumulate_xrf(xrf_det_datasets_3d[det], calibrated)
+                        _accumulate_xrf(raw_xrf_det_datasets_3d[det], grid_3d)
 
-                if has_multiple:
-                    sum_dataset_4d[:, :, en_idx, :] = energy_sum_4d
-                    xrf_sum_accum += energy_sum_4d
-                else:
-                    # Single detector fallback
-                    det0 = detector_names[0]
-                    single_4d = det_datasets_4d[det0][:, :, en_idx, :]
-                    xrf_sum_accum += single_4d
+                sum_dataset_4d[:, :, en_idx, :] = energy_sum_4d
+                raw_sum_dataset_4d[:, :, en_idx, :] = raw_energy_sum_4d
+                _accumulate_xrf(xrf_dataset_3d, energy_sum_4d)
+                _accumulate_xrf(raw_xrf_dataset_3d, raw_energy_sum_4d)
 
                 sum_dataset_3d[:, :, en_idx] = xanes_preview_grid
-
-            # Save XRF Accumulator to datasets
-            xrf_dataset_3d[:] = xrf_sum_accum
-            for det in detector_names:
-                xrf_det_datasets_3d[det][:] = xrf_det_accum[det]
-
                 if (en_idx + 1) % 20 == 0 or en_idx == num_energies - 1:
                     print(f"    -> Progress: {en_idx + 1}/{num_energies} energies.")
 
-            # Save XRF Accumulator to dataset
-            xrf_dataset_3d[:] = xrf_sum_accum
-
         print(f"\n[SUCCESS] Multi-mode HDF5 saved to: {final_save_path}")
+        print(f"XRF calibration for PyMCA fitting: zero={xrf_energy_ev[0] / 1000:g} keV, gain=0.01 keV/channel")
         print("1. For XRF ROI Imaging: Open 'xrf_measurement/sdd_xrf_stack_3d'")
         print("2. For XANES PCA: Open 'xanes_measurement/sdd_xanes_stack_3d' -> 'Load as 1D Stack'")
         print("3. For Full Hypercube: Open 'full_4d_measurement'")

@@ -1,4 +1,5 @@
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 import matplotlib.pyplot as plt
 import os
 import sys
@@ -627,11 +628,13 @@ try:
     root.withdraw()
     root.attributes("-topmost", True)
     root.deiconify()
+    root.lift()
     root.update()
     root.focus_force()
     
     if "{func_name}" == "asksaveasfilename":
         path = filedialog.asksaveasfilename(
+            parent=root,
             title={repr(title)},
             initialdir={repr(initialdir)},
             initialfile={repr(initialfile)},
@@ -641,18 +644,21 @@ try:
         )
     elif "{func_name}" == "askopenfilename":
         path = filedialog.askopenfilename(
+            parent=root,
             title={repr(title)},
             initialdir={repr(initialdir)},
             filetypes={repr(filetypes)}
         )
     elif "{func_name}" == "askopenfilenames":
         path = filedialog.askopenfilenames(
+            parent=root,
             title={repr(title)},
             initialdir={repr(initialdir)},
             filetypes={repr(filetypes)}
         )
     elif "{func_name}" == "askdirectory":
         path = filedialog.askdirectory(
+            parent=root,
             title={repr(title)},
             initialdir={repr(initialdir)}
         )
@@ -968,12 +974,12 @@ def get_sdd_intensity_map(file_path, x_coords, y_coords, channel_roi=None, xrf_r
     Loads raw SDD binary data, applies roll shift and spatial trim, and returns the 2D intensity map.
     Supports channel_roi=(ch1, ch2) or xrf_roi=(min_eV, max_eV) with optional detector energy calibration.
     """
-    if not os.path.exists(file_path):
+    if not sdd_source_exists(file_path):
         return None, None
         
     try:
         pixels_per_spectrum = 256
-        data_1d = np.fromfile(file_path, dtype=np.uint32)
+        data_1d = read_sdd_source(file_path).reshape(-1)
         
         num_spectra = len(data_1d) // pixels_per_spectrum
         
@@ -1377,14 +1383,14 @@ def interactive_channel_selector(path_pack, initial_roi=(20, 40), use_calibratio
 
     def load_detector_spectrum(det_name):
         f_path = sdd_files[det_name].get(rep_e) if isinstance(sdd_files[det_name], dict) else sdd_files[det_name]
-        if not f_path or not os.path.exists(f_path):
+        if not f_path or not sdd_source_exists(f_path):
             if isinstance(sdd_files[det_name], dict) and sdd_files[det_name]:
                 alt_e = next(iter(sdd_files[det_name]))
                 f_path = sdd_files[det_name][alt_e]
             else:
                 return None
         try:
-            data_1d = np.fromfile(f_path, dtype=np.uint32)
+            data_1d = read_sdd_source(f_path).reshape(-1)
             num_s = min(len(data_1d) // 256, path_pack.get('x', np.array([])).size)
             s2d = data_1d[:num_s * 256].reshape((num_s, 256))
             return np.sum(s2d, axis=0)

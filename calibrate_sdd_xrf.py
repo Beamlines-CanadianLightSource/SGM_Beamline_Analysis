@@ -1,4 +1,5 @@
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 import matplotlib.pyplot as plt
 import os
 import sys
@@ -10,6 +11,14 @@ from IPython.display import display, clear_output
 from analyze_sgm_bsky_data import analyze_sgm_bsky_data, browse_beamline_data
 from alignment_utils import HAS_GUI
 import sdd_calibration_utils as calib_utils
+from sdd_element_roi_utils import ELEMENT_EMISSION_LINES
+
+
+def _on_calibration_figure_click(event):
+    if event.dblclick and event.button == 1:
+        from plot_sgm_bsky_data import _copy_fig_to_clipboard
+        _copy_fig_to_clipboard(event.canvas.figure)
+
 
 class SDDCalibrationGUI:
     def __init__(self, data_pack=None):
@@ -19,22 +28,16 @@ class SDDCalibrationGUI:
         self.detected_peaks_all = {} # {sdd_id: array_of_peak_channels}
         self.detector_active = {} # {sdd_id: Checkbox}
         
-        # Known peaks for reference (User can override)
+        peak_names = (
+            "B-K", "C-K", "N-K", "O-K", "F-K", "Na-K", "Mg-K", "Al-K", "Si-K",
+            "K-L", "Ca-L", "Sc-L", "Ti-L", "V-L", "Cr-L", "Mn-L", "Fe-L",
+            "Co-L", "Ni-L", "Cu-L", "Zn-L", "Ga-L", "Ge-L", "As-L", "Se-L", "Br-L",
+            "Mo-M", "Ru-M", "Ba-M", "La-M", "Ce-M", "Pr-M", "Nd-M", "Sm-M", "Eu-M",
+            "Gd-M", "Tb-M", "Dy-M", "Ho-M", "Er-M", "Tm-M", "Yb-M", "Lu-M",
+        )
         self.standard_peaks = {
-            # K-Edges
-            "B-K": 183.3, "C-K": 277.0, "N-K": 392.4, "O-K": 524.9, "F-K": 677.0, 
-            "Na-K": 1041.0, "Mg-K": 1253.6, "Al-K": 1486.7, "Si-K": 1739.0,
-            # L-Edges (L3 typically)
-            "K-L": 294.6, "Ca-L": 346.4, "Sc-L": 398.8, "Ti-L": 453.8, "V-L": 512.1, 
-            "Cr-L": 574.1, "Mn-L": 638.7, "Fe-L": 706.8, "Co-L": 778.1, "Ni-L": 852.7, 
-            "Cu-L": 932.7, "Zn-L": 1021.8, "Ga-L": 1116.4, "Ge-L": 1217.0, "As-L": 1323.2, 
-            "Se-L": 1433.9, "Br-L": 1550.0,
-            # M-Edges (M-alpha emission)
-            "Mo-M": 229.3, "Ru-M": 280.0, "Ba-M": 780.5,
-            # Rare Earth M-Edges (M-alpha emission)
-            "La-M": 833.3, "Ce-M": 883.3, "Pr-M": 928.8, "Nd-M": 977.7, "Sm-M": 1080.9, 
-            "Eu-M": 1130.9, "Gd-M": 1185.2, "Tb-M": 1241.1, "Dy-M": 1292.8, "Ho-M": 1351.1, 
-            "Er-M": 1405.7, "Tm-M": 1462.3, "Yb-M": 1521.3, "Lu-M": 1581.2
+            name: ELEMENT_EMISSION_LINES[tuple(name.upper().split("-"))]
+            for name in peak_names
         }
         
         self.detector_widgets = {} # {sdd_id: [widgets for each point]}
@@ -123,6 +126,7 @@ class SDDCalibrationGUI:
             widgets.HTML("<hr>"),
             actions_box,
             self.status,
+            widgets.HTML("Double-click the figure to copy it to the Windows clipboard."),
             self.out_plot,
             self.out
         ])
@@ -223,9 +227,9 @@ class SDDCalibrationGUI:
             sum_spec = np.zeros(256)
             for energy in energies_to_sum:
                 p = self.data_pack['sdd_files'][sdd_id].get(energy)
-                if p and os.path.exists(p):
+                if p and sdd_source_exists(p):
                     try:
-                        d1d = np.fromfile(p, dtype=np.uint32)
+                        d1d = read_sdd_source(p).reshape(-1)
                         num_pixels = len(d1d) // 256
                         if num_pixels > 0:
                             spec_2d = d1d[:num_pixels*256].reshape((num_pixels, 256))
@@ -240,6 +244,7 @@ class SDDCalibrationGUI:
             if num_dets == 0: return
             
             fig, axes = plt.subplots(num_dets, 1, figsize=(10, 3 * num_dets), sharex=True)
+            fig.canvas.mpl_connect('button_press_event', _on_calibration_figure_click)
             if num_dets == 1: axes = [axes]
             
             self.detected_peaks_all = {}

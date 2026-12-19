@@ -2,6 +2,7 @@ import os
 import sys
 import re
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 try:
@@ -385,7 +386,9 @@ def plot_selected_emission_spectra(
             gain = calib_data[ref_det].get('gain', 1.0)
             offset = calib_data[ref_det].get('offset', 0.0)
 
-        if gain != 1.0 or offset != 0.0:
+        if data_pack.get('legacy_emission_axis') is not None:
+            emission_axis = data_pack['legacy_emission_axis']
+        elif gain != 1.0 or offset != 0.0:
             emission_axis = sdd_calib.channel_to_energy(np.arange(256), gain, offset)
         else:
             emission_axis = np.arange(256) * 10.0
@@ -395,11 +398,14 @@ def plot_selected_emission_spectra(
         xlabel = "Emission Channel"
 
     # Identify element & theoretical emission line
-    detected_elem, detected_edge, theoretical_fluor_ev = auto_detect_element_and_edge(
-        data_pack=data_pack,
-        element=element,
-        edge=edge
-    )
+    if data_pack.get('legacy_format') and element is None:
+        detected_elem, detected_edge, theoretical_fluor_ev = None, None, None
+    else:
+        detected_elem, detected_edge, theoretical_fluor_ev = auto_detect_element_and_edge(
+            data_pack=data_pack,
+            element=element,
+            edge=edge
+        )
     if detected_elem and theoretical_fluor_ev is not None:
         print(f"  [Auto Element Detection] Target: {detected_elem} {detected_edge}-edge "
               f"(Theoretical Emission: {theoretical_fluor_ev:.1f} eV)")
@@ -410,11 +416,10 @@ def plot_selected_emission_spectra(
         det_spectra = []
         for det_name in target_dets:
             p = data_pack['sdd_files'][det_name].get(en)
-            if p and os.path.exists(p):
-                d1d = np.fromfile(p, dtype=np.uint32)
-                num_s = len(d1d) // 256
+            if p and sdd_source_exists(p):
+                s2d = read_sdd_source(p)
+                num_s = len(s2d)
                 if num_s > 0:
-                    s2d = d1d[:num_s * 256].reshape((num_s, 256))
                     if spatial_mask is not None and spatial_mask.size >= num_s:
                         m = spatial_mask[:num_s]
                         spec = np.sum(s2d[m], axis=0) if np.any(m) else np.sum(s2d, axis=0)

@@ -1,7 +1,9 @@
 import numpy as np
+from legacy_sgm_sources import read_sdd_source, sdd_source_exists
 import h5py
 import sys
 import os
+import hashlib
 try:
     import tkinter as tk
     from tkinter import messagebox, simpledialog, filedialog
@@ -15,6 +17,36 @@ from alignment_utils import (
     safe_filedialog_call, format_num_val, HAS_GUI,
     safe_messagebox_askyesno, safe_simpledialog_askstring, get_safe_save_path
 )
+
+
+def _windows_path_length(path):
+    return len(os.path.abspath(path).encode("utf-16-le")) // 2
+
+
+def pymca_default_filename(source_path, directory, suffix, fallback):
+    base = os.path.splitext(os.path.basename(source_path))[0] if source_path else fallback
+    filename = base + suffix
+    longest_suffix = "_Elemental_PyMca.h5"
+    if os.name != 'nt' or _windows_path_length(os.path.join(directory, base + longest_suffix)) <= 251:
+        return filename
+
+    digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:8]
+    available = 250 - _windows_path_length(directory) - len(longest_suffix)
+    prefix_budget = max(0, available - len(digest) - 1)
+    prefix = ""
+    for char in base:
+        if len((prefix + char).encode("utf-16-le")) // 2 > prefix_budget:
+            break
+        prefix += char
+    short_base = f"{prefix.rstrip(' ._')}_{digest}" if prefix.rstrip(' ._') else f"pymca_{digest}"
+    return short_base + suffix
+
+
+def validate_pymca_output_path(path):
+    if os.name == 'nt' and _windows_path_length(path) > 259:
+        raise ValueError("PyMca cannot reliably open this Windows path because it exceeds 259 characters. "
+                         "Choose a shorter output folder or filename.")
+
 
 def get_user_file_action(filename, output_path):
     """
@@ -247,7 +279,8 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
         if initial_dir:
             os.makedirs(initial_dir, exist_ok=True)
         suffix = "_PCA-CA.h5" if normalize else "_Raw_PCA-CA.h5"
-        initial_name = os.path.splitext(os.path.basename(h5_src))[0] + suffix if h5_src else ("pca_ca_stack.h5" if normalize else "raw_pca_ca_stack.h5")
+        initial_name = (pymca_default_filename(h5_src, initial_dir, suffix, "pca_ca_stack")
+                        if h5_src else ("pca_ca_stack.h5" if normalize else "raw_pca_ca_stack.h5"))
         
         func = getattr(filedialog, 'asksaveasfilename', 'asksaveasfilename') if filedialog else 'asksaveasfilename'
         final_save_path = safe_filedialog_call(
@@ -265,6 +298,8 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
     if not final_save_path:
         print("    -> Save operation cancelled.")
         return None
+
+    validate_pymca_output_path(final_save_path)
 
     # --- Check if file exists and prompt user (only if not already handled by filedialog) ---
     # Note: asksaveasfilename already handles the overwrite prompt, but we keep this for CLI safety
@@ -287,6 +322,8 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
             else:
                 print("    -> Save operation cancelled.")
                 return
+
+    validate_pymca_output_path(final_save_path)
 
     x_raw = path_pack.get('x', np.array([]))
     y_raw = path_pack.get('y', np.array([]))
@@ -569,11 +606,11 @@ def save_pymca_stack_h5(path_pack, output_path=None, channel_roi=None, xrf_roi=N
                 for det_name in detector_names:
                     sdd_filepath = path_pack['sdd_files'][det_name].get(energy)
                     
-                    if not sdd_filepath or not os.path.exists(sdd_filepath):
+                    if not sdd_filepath or not sdd_source_exists(sdd_filepath):
                         continue
                         
                     try:
-                        data_1d = np.fromfile(sdd_filepath, dtype=np.uint32)
+                        data_1d = read_sdd_source(sdd_filepath).reshape(-1)
                         n_spec = len(data_1d) // 256
                         
                         if n_spec == 0:

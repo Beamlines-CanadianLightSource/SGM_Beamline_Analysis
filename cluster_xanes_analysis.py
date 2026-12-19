@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import textwrap
 
 # Prevent OpenMP duplicate runtime warnings from threadpoolctl / scikit-learn
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -18,6 +19,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.transforms import Bbox
 from PIL import Image, PngImagePlugin
 from sklearn.cluster import KMeans
 try:
@@ -205,7 +207,7 @@ def save_csv_with_header(csv_path, df, scan_info, full_meta=None):
         print(f"  [CSV Export] Error saving to {csv_path}: {e}")
         raise
 
-from pca_xanes_analysis import resolve_pca_h5_path
+from pca_xanes_analysis import _comparison_title, resolve_pca_h5_path
 
 def _cluster_colormap(n_clusters):
     try:
@@ -485,6 +487,8 @@ def _display_scrollable_figure(fig):
             if isinstance(fig.canvas, widgets.Widget):
                 fig.canvas.layout.width = f"{int(fig.get_figwidth() * fig.dpi)}px"
                 fig.canvas.layout.flex = "0 0 auto"
+                # Initialize the canvas representation before nesting it in a Box.
+                fig.canvas._repr_mimebundle_()
                 display(widgets.Box(
                     [fig.canvas], layout=widgets.Layout(width="100%", overflow="auto"),
                 ))
@@ -511,7 +515,7 @@ def _display_scrollable_figure(fig):
 
 def plot_multi_cluster_results(all_results, h5_path, i0_info=None, apply_waterfall=False, waterfall_offset=None, energy_range=None, figsize=None):
     """
-    Plots cluster maps and spectra for all detectors side-by-side.
+    Plot a shared two-row comparison of detector maps and spectra.
     """
     if i0_info is None:
         scan_info = get_h5_metadata(h5_path)
@@ -520,8 +524,6 @@ def plot_multi_cluster_results(all_results, h5_path, i0_info=None, apply_waterfa
         i0_info = f"Yes (I0 Source: {i0_source})" if norm_status == 'Yes' else "No (Raw Intensity)"
 
     n_det = len(all_results)
-    n_clusters = all_results[0]['cluster_spectra'].shape[0]
-    
     x_axis = all_results[0]['x']
     y_axis = all_results[0]['y']
     energy = all_results[0]['energy']
@@ -529,37 +531,26 @@ def plot_multi_cluster_results(all_results, h5_path, i0_info=None, apply_waterfa
     scan_name = os.path.splitext(os.path.basename(h5_path))[0]
     output_dir = os.path.dirname(h5_path)
     
-    # --- Figure 1: Cluster Maps ---
-    map_figsize = (2.24*n_det, 2.8) if figsize is None else (figsize[0]*0.7, figsize[1]*0.56)
+    comparison_size = (2.24 * n_det, 6.8) if figsize is None else (figsize[0] * 0.7, max(figsize[1] * 1.12, 6.8))
     with plt.ioff():
-        fig_map, axes_map = plt.subplots(1, n_det, figsize=map_figsize, squeeze=False)
-    fig_map.canvas.mpl_connect('button_press_event', _on_cluster_figure_click)
-    fig_map.suptitle(f"Multi-Detector Cluster Maps: {scan_name}\n[Normalized: {i0_info}]", fontsize=12, fontweight='bold')
-    cmap = _cluster_colormap(n_clusters)
-    
-    for i, res in enumerate(all_results):
-        ax = axes_map[0, i]
-        masked_map = np.ma.masked_where(res['cluster_map'] == -1, res['cluster_map'])
-        ax.imshow(masked_map, extent=[x_axis[0], x_axis[-1], y_axis[-1], y_axis[0]], cmap=cmap,
-                  vmin=0, vmax=max(n_clusters - 1, 1), interpolation='nearest')
-        ax.set_title(f"{get_sdd_label(res['dataset'], h5_path)}", fontsize=9.5, fontweight='bold')
-        ax.set_xlabel("X (mm)")
-        if i == 0: ax.set_ylabel("Y (mm)")
+        fig, axes = plt.subplots(2, n_det, figsize=comparison_size, squeeze=False)
+    fig.canvas.mpl_connect('button_press_event', _on_cluster_figure_click)
+    title = fig.suptitle(_comparison_title("Multi-Detector Cluster Maps and Spectra", scan_name, i0_info, fig),
+                         fontsize=12, fontweight='bold')
+    title.set_in_layout(False)
 
-    plt.tight_layout(rect=[0, 0, 1, 0.90])
-    map_plot_path = os.path.join(output_dir, f"{scan_name}_cluster_comparison_maps.png")
-    plt.savefig(map_plot_path, dpi=150, bbox_inches='tight')
-
-    # --- Figure 2: Cluster Spectra ---
-    spec_figsize = (2.66*n_det, 3.85) if figsize is None else (figsize[0]*0.7, figsize[1]*0.7)
-    with plt.ioff():
-        fig_spec, axes_spec = plt.subplots(1, n_det, figsize=spec_figsize, squeeze=False)
-    fig_spec.canvas.mpl_connect('button_press_event', _on_cluster_figure_click)
-    fig_spec.suptitle(f"Multi-Detector Cluster Spectra: {scan_name}\n[Normalized: {i0_info}]", fontsize=12, fontweight='bold')
-    
     for i, res in enumerate(all_results):
-        ax = axes_spec[0, i]
+        ax_map, ax_spec = axes[:, i]
         spectra = res['cluster_spectra']
+        n_clusters = spectra.shape[0]
+        cmap = _cluster_colormap(n_clusters)
+        masked_map = np.ma.masked_where(res['cluster_map'] == -1, res['cluster_map'])
+        ax_map.imshow(masked_map, extent=[x_axis[0], x_axis[-1], y_axis[-1], y_axis[0]], cmap=cmap,
+                      vmin=0, vmax=max(n_clusters - 1, 1), interpolation='nearest')
+        ax_map.set_title(get_sdd_label(res['dataset'], h5_path), fontsize=9.5, fontweight='bold')
+        ax_map.set_xlabel("X (mm)")
+        if i == 0:
+            ax_map.set_ylabel("Y (mm)")
 
         if apply_waterfall:
             if waterfall_offset is None or waterfall_offset <= 0:
@@ -572,28 +563,80 @@ def plot_multi_cluster_results(all_results, h5_path, i0_info=None, apply_waterfa
 
         for k in range(n_clusters):
             y_val = spectra[k, :] + (k * offset_step)
-            lbl = f"C{k+1}" + (f" (+{k*offset_step:.1f})" if apply_waterfall and k > 0 else "")
-            ax.plot(energy, y_val, color=cmap(k), linewidth=1.5, label=lbl)
+            pixel_count = np.count_nonzero(res['cluster_map'] == k)
+            ax_spec.plot(energy, y_val, color=cmap(k), linewidth=1.5,
+                         label=f"C{k+1} (pixels: {pixel_count})")
 
-        ax.set_title(f"{get_sdd_label(res['dataset'], h5_path)}", fontsize=9.5, fontweight='bold')
-        ax.set_xlabel("Energy (eV)")
-        if i == 0: ax.set_ylabel("Intensity" + (" (Waterfall Offset)" if apply_waterfall else ""))
-        ax.grid(True, alpha=0.4, linestyle='--')
+        ax_spec.set_xlabel("Energy (eV)")
+        if i == 0:
+            ax_spec.set_ylabel("Intensity" + (" (Waterfall Offset)" if apply_waterfall else ""))
+        ax_spec.grid(True, alpha=0.4, linestyle='--')
         if energy_range is not None and len(energy_range) == 2:
-            ax.set_xlim(energy_range[0], energy_range[1])
-        if i == n_det - 1:
-            ax.legend(loc='upper right', fontsize='x-small', frameon=True)
+            ax_spec.set_xlim(energy_range[0], energy_range[1])
 
-    plt.tight_layout(rect=[0, 0, 1, 0.90])
+    handles, labels = axes[1, -1].get_legend_handles_labels()
+    legend_x = min(0.55 / fig.get_figwidth(), 0.30)
+    legend = fig.legend(
+        handles, labels, loc='upper left', bbox_to_anchor=(legend_x, 0.98),
+        title=get_sdd_label(all_results[-1]['dataset'], h5_path),
+        fontsize='x-small', title_fontsize='x-small', labelspacing=0.25,
+        borderaxespad=0, frameon=True,
+    )
+    legend.set_in_layout(False)
+
+    def position_header():
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        legend_bounds = legend.get_window_extent(renderer).transformed(fig.transFigure.inverted())
+        title_left = legend_bounds.x1 + 0.02
+        if (1 - title_left) * fig.get_figwidth() >= 2.5:
+            width = max(16, int((1 - title_left) * fig.get_figwidth() * 8))
+            title.set_text("\n".join(textwrap.fill(line, width=width, break_on_hyphens=False)
+                                     for line in title.get_text().splitlines()))
+            title.set_x((title_left + 1) / 2)
+        else:
+            title_bounds = title.get_window_extent(renderer).transformed(fig.transFigure.inverted())
+            legend.set_bbox_to_anchor((legend_x, title_bounds.y0 - 0.02), transform=fig.transFigure)
+        fig.canvas.draw()
+        title_bounds = title.get_window_extent(renderer).transformed(fig.transFigure.inverted())
+        legend_bounds = legend.get_window_extent(renderer).transformed(fig.transFigure.inverted())
+        return min(title_bounds.y0, legend_bounds.y0)
+
+    header_bottom = position_header()
+    required_height = (1 - header_bottom) * fig.get_figheight() + 5.2
+    if fig.get_figheight() < required_height:
+        fig.set_size_inches(fig.get_figwidth(), required_height, forward=True)
+        header_bottom = position_header()
+    fig.tight_layout(rect=[0, 0, 1, header_bottom - 0.02], h_pad=2.0)
+    title.set_in_layout(True)
+    legend.set_in_layout(True)
+
+    # Keep the existing separate PNG exports as well as the combined notebook figure.
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    map_bounds = Bbox.union([ax.get_tightbbox(renderer) for ax in axes[0]])
+    map_plot_path = os.path.join(output_dir, f"{scan_name}_cluster_comparison_maps.png")
+    fig.savefig(map_plot_path, dpi=150, bbox_inches=map_bounds.expanded(1.02, 1.05).transformed(fig.dpi_scale_trans.inverted()))
+
+    for ax, res in zip(axes[1], all_results):
+        ax.set_title(get_sdd_label(res['dataset'], h5_path), fontsize=9.5, fontweight='bold')
+    legacy_legend = axes[1, -1].legend(loc='upper right', fontsize='x-small', frameon=True)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    spec_bounds = Bbox.union([ax.get_tightbbox(renderer) for ax in axes[1]])
     spec_plot_path = os.path.join(output_dir, f"{scan_name}_cluster_comparison_spectra.png")
-    plt.savefig(spec_plot_path, dpi=150, bbox_inches='tight')
+    fig.savefig(spec_plot_path, dpi=150, bbox_inches=spec_bounds.expanded(1.02, 1.05).transformed(fig.dpi_scale_trans.inverted()))
+    legacy_legend.remove()
+    for ax in axes[1]:
+        ax.set_title("")
+    fig.canvas.draw_idle()
+
+    combined_path = os.path.join(output_dir, f"{scan_name}_cluster_comparison.png")
+    fig.savefig(combined_path, dpi=150, bbox_inches='tight')
     
-    print(f"\nMulti-detector clustering plots saved to:\n  -> {map_plot_path}\n  -> {spec_plot_path}")
+    print(f"\nMulti-detector clustering plots saved to:\n  -> {combined_path}\n  -> {map_plot_path}\n  -> {spec_plot_path}")
     
-    scrolled_map = _display_scrollable_figure(fig_map)
-    scrolled_spec = _display_scrollable_figure(fig_spec)
-    
-    if not (scrolled_map or scrolled_spec):
+    if not _display_scrollable_figure(fig):
         plt.show()
 
 def save_combined_cluster_sums(all_results, h5_path, use_full_metadata=False, metadata=None):
@@ -643,19 +686,15 @@ def plot_results(x_coords, y_coords, energy, cluster_map, spectra, dataset_name,
     fig.canvas.mpl_connect('button_press_event', _on_cluster_figure_click)
 
     det_lbl = get_sdd_label(dataset_name, os.path.join(output_dir, f"{scan_name}.h5"))
-    fig.suptitle(f"K-Means Cluster Analysis: {det_lbl}\n[Normalized: {i0_info}]", fontsize=12, fontweight='bold')
+    fig.suptitle(_comparison_title("K-Means Cluster Analysis", det_lbl, i0_info, fig), fontsize=12, fontweight='bold')
 
     cmap = _cluster_colormap(n_clusters)
     masked_map = np.ma.masked_where(cluster_map == -1, cluster_map)
     
-    im = ax1.imshow(masked_map, extent=[x_coords[0], x_coords[-1], y_coords[-1], y_coords[0]], 
-                    cmap=cmap, vmin=0, vmax=max(n_clusters - 1, 1), interpolation='nearest')
+    ax1.imshow(masked_map, extent=[x_coords[0], x_coords[-1], y_coords[-1], y_coords[0]],
+               cmap=cmap, vmin=0, vmax=max(n_clusters - 1, 1), interpolation='nearest')
     
-    cbar = fig.colorbar(im, ax=ax1, ticks=range(n_clusters))
-    cbar.ax.set_yticklabels([f"{i+1}" for i in range(n_clusters)])
-    cbar.set_label('Cluster ID')
-    
-    ax1.set_title(f"Cluster Map ({det_lbl}, k={n_clusters})", fontsize=9.5, fontweight='bold')
+    ax1.set_title(f"Cluster Map\n{det_lbl} (k={n_clusters})", fontsize=9.5, fontweight='bold')
     ax1.set_xlabel("X (mm)")
     ax1.set_ylabel("Y (mm)")
 
@@ -671,12 +710,13 @@ def plot_results(x_coords, y_coords, energy, cluster_map, spectra, dataset_name,
 
     for i in range(n_clusters):
         y_val = spectra[i, :] + (i * offset_step)
-        lbl = f"Cluster {i+1}" + (f" (+{i*offset_step:.2f})" if apply_waterfall and i > 0 else "")
+        pixel_count = np.count_nonzero(cluster_map == i)
+        lbl = f"Cluster {i+1} (pixels: {pixel_count})"
         ax2.plot(energy, y_val, color=cmap(i), linewidth=1.8, label=lbl)
 
-    ax2.set_title(f"Cluster-Averaged XANES Spectra ({det_lbl})", fontsize=9.5, fontweight='bold')
+    ax2.set_title(f"Cluster-Averaged XANES Spectra\n{det_lbl}", fontsize=9.5, fontweight='bold')
     ax2.set_xlabel("Energy (eV)")
-    ax2.set_ylabel("Intensity" + (" (Waterfall Offset)" if apply_waterfall else ""))
+    ax2.set_ylabel("Intensity")
     ax2.grid(True, linestyle='--', alpha=0.6)
     
     if energy_range is not None and len(energy_range) == 2:
@@ -684,7 +724,7 @@ def plot_results(x_coords, y_coords, energy, cluster_map, spectra, dataset_name,
 
     ax2.legend(loc='center left', bbox_to_anchor=(1.02, 0.5), fontsize='small', frameon=True)
 
-    plt.tight_layout(rect=[0, 0, 0.88, 0.94])
+    fig.tight_layout(rect=[0, 0, 0.88, 1])
     
     plot_path = os.path.join(output_dir, f"{scan_name}_{dataset_name}_cluster_preview.png")
     plt.savefig(plot_path, dpi=150, bbox_inches='tight')
